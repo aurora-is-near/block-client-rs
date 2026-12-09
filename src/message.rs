@@ -128,9 +128,9 @@ impl BlockMessage {
     /// assert_eq!(decoded.payload, "{}");
     /// # Ok::<(), std::str::Utf8Error>(())
     /// ```
-    pub fn try_decode_with<T, E>(
-        &self,
-        decode: impl FnOnce(&Self) -> Result<T, E>,
+    pub fn try_decode_with<'a, T, E>(
+        &'a self,
+        decode: impl FnOnce(&'a Self) -> Result<T, E>,
     ) -> Result<BlockMessage<T>, E> {
         Ok(BlockMessage {
             id: self.id,
