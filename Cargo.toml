@@ -1,30 +1,53 @@
 [package]
 name = "block-client-rs"
 authors = ["Aurora Labs <hello@aurora.dev>"]
-version = "0.1.5"
+version = "0.2.0"
 edition = "2024"
 readme = "README.md"
 repository = "https://github.com/aurora-is-near/block-client-rs.git"
-description = "Client for the block API service"
+documentation = "https://aurora-is-near.github.io/block-client-rs/"
+description = "Client for the block storage service"
 keywords = ["block", "client", "api", "service", "grpc"]
 publish = false
-license = "CC0-1"
-
-[dependencies]
-anyhow = "1"
-chrono = "0.4"
-clap = { version = "4", features = ["derive"] }
-prost = "0.14"
-serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
-tonic = { version = "0.14", features = ["channel"] }
-tonic-prost = "0.14"
-
-[build-dependencies]
-tonic-prost-build = "0.14"
-walkdir = "2"
+license = "CC0-1.0"
 
 [features]
+# TLS for `https://` URLs with the root certificates of the system.
+tls = ["tls-native-roots"]
+# TLS with the root certificates of the system or with the ones built into the binary.
+tls-native-roots = ["tonic/tls-ring", "tonic/tls-native-roots"]
+tls-webpki-roots = ["tonic/tls-ring", "tonic/tls-webpki-roots"]
+# The server side of the protocol, e.g. for a mock of the block service in tests.
+server = []
+
+[dependencies]
+prost = "0.14"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["sync"] }
+tokio-stream = { version = "0.1", default-features = false }
+tonic = { version = "0.14", default-features = false, features = ["channel", "codegen"] }
+tonic-prost = "0.14"
+
+[dev-dependencies]
+anyhow = "1"
+# Enables the server side of the protocol for the mocks of the block service in the tests.
+block-client-rs = { path = ".", features = ["server"] }
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+# `tls-native-roots` isn't used by the tests themselves: it makes `tonic` support the root
+# certificates of the system even if the crate is built with `tls-webpki-roots` only, as another
+# dependency of an application may do. The `tls_roots` test checks that the client doesn't need
+# these certificates then.
+tonic = { version = "0.14", default-features = false, features = ["router", "server", "tls-native-roots"] }
+# Generates the code of the protocol in the `proto` test.
+tonic-prost-build = "0.14"
+
+[lints.rust]
+# The whole public API is documented: CI publishes the documentation.
+missing_docs = "deny"
 
 [lints.clippy]
 all = { level = "deny", priority = -1 }

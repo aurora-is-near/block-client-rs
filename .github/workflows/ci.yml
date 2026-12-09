@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+# The job which publishes the documentation asks for more on its own.
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The `.proto` definitions are needed by the test of the code generated from them.
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets
+
+      - name: Clippy with TLS
+        run: cargo clippy --all-targets --features tls
+
+      - name: Test
+        run: cargo test
+
+      - name: Test with TLS
+        run: cargo test --features tls
+
+      # The `tls_roots` test is compiled only if `tls-webpki-roots` is the only TLS feature.
+      - name: Test with TLS and the root certificates built into the binary
+        run: cargo test --features tls-webpki-roots
+
+      - name: Check the library without dev-dependencies
+        run: cargo check --lib
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      # The code of the protocol is checked in, so the submodule with the definitions isn't needed.
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the documentation
+        env:
+          # Broken links and other mistakes in the documentation fail the build.
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --all-features
+
+      - name: Add the root page
+        # The documentation of the crate is in a subdirectory: the root of the site redirects to it.
+        run: echo '<meta http-equiv="refresh" content="0; url=block_client_rs/index.html">' > target/doc/index.html
+
+      - name: Upload the documentation
+        if: github.event_name == 'push'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: target/doc
+
+  # Publishes the documentation of the main branch to GitHub Pages, only if the checks have passed.
+  # GitHub Pages has to be enabled for the repository with "GitHub Actions" as the source.
+  publish-docs:
+    if: github.event_name == 'push'
+    needs: [ check, docs ]
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    # A deployment which is in progress is not canceled by the next one.
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - name: Publish to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
