@@ -3,7 +3,7 @@
 All notable changes to this project will be documented in this file.
 The project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.2.0 - 2026-12-09
 
 The API of the crate is redesigned, so this release is not compatible with `0.1.x`.
 
@@ -79,7 +79,8 @@ and the service as it is.
     known to the client is not an error.
   - `next_response` returns `Option<Result<WriteResponse>>` instead of the response of the protocol; `None` is
     the end of the stream.
-  - `finish` returns nothing, and finishing a stream twice is not an error.
+  - `finish` returns nothing, and finishing a stream twice is not an error. Writing to a stream which is finished
+    or terminated by the service is an `Error::Closed`.
   - A request which is larger than `max_message_size` is rejected by `write_message` and `write_block` with
     `Error::WriteRequestTooLarge` before it's sent, and the stream stays open. Before, such a request was accepted
     and then terminated the whole write stream with an `Internal` status.
@@ -102,6 +103,10 @@ and the service as it is.
   - `BlocksStream::catchup_in_progress` tells if the last received message is delivered during a catchup.
   - `BlocksStream::request_id` and `BlocksWriteStream::request_id` return the ID the service assigns to
     a streaming request (the `x-reqid` header).
+- `BlockMessage` is generic over the payload: `BlockMessage<T>`. The clients read and write `BlockMessage<Vec<u8>>`,
+  which is the default, and `BlockMessage::try_decode_with` applies a decoder of the caller to a received message and
+  returns a message with the decoded payload and the same ID, format and compression. The decoded payload can
+  borrow from the message.
 - `BlockReader::from_channel`, `CursorReader::from_channel` and `Config::channel`: the clients can share one
   connection. The clients are `Clone`.
 - `Config::new(url, token)` creates a config with the default settings of the connection, and `Config::default()`
@@ -136,6 +141,22 @@ and the service as it is.
 - `clippy` errors with the current stable toolchain; the code is formatted with `rustfmt`.
 - The example was spinning in a hot loop after the stream had been closed.
 - The usage example in the README.
+
+## 0.1.5 - 2026-10-12
+
+### Breaking changes
+
+- The `types::bus_message` module, added in `0.1.4`, is removed: `BusMessage` with its `Envelope` and the `Payload`
+  trait with its implementation for `NEARBlock`. The crate has no types for the deserialization of the payloads of
+  the blocks anymore.
+
+### Changed
+
+- The dependencies of the removed module are removed as well: `aurora-refiner-types`, `hex`, `lz4`, `num-derive`,
+  `num-traits`, `rand`, `serde_cbor` and `serde_json`.
+- The `proto` submodule is updated to the definitions of the payloads for nearcore 2.13.0. The `blocksapi` package,
+  the only one which is included into the crate, isn't changed.
+- The `client` binary doesn't deserialize the received blocks anymore: it prints their heights only.
 
 ## 0.1.0 - 2025-01-13
 
