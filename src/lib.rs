@@ -95,6 +95,8 @@
 //!   features, whatever features of `tonic` the other dependencies of an application enable.
 //! - `server` — the server side of the protocol in [`proto`], e.g. for a mock of the block service
 //!   in tests.
+//! - `cli` — the `block-fetcher` binary, which saves blocks as JSON and decodes their payloads for
+//!   that. The feature adds nothing to the library.
 
 pub use config::Config;
 pub use cursor::{CursorPositionRequest, CursorReader};

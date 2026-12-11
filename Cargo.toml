@@ -19,8 +19,31 @@ tls-native-roots = ["tonic/tls-ring", "tonic/tls-native-roots"]
 tls-webpki-roots = ["tonic/tls-ring", "tonic/tls-webpki-roots"]
 # The server side of the protocol, e.g. for a mock of the block service in tests.
 server = []
+# The `block-fetcher` binary. Its dependencies aren't needed by the library: it's the binary which
+# decodes the payloads of the blocks, the library knows nothing about their content.
+cli = [
+    "dep:base64",
+    "dep:clap",
+    "dep:lz4",
+    "dep:minicbor",
+    "dep:serde_json",
+    "tokio/macros",
+    "tokio/rt",
+    "tokio/time",
+]
 
 [dependencies]
+# The dependencies of the `block-fetcher` binary, see the `cli` feature.
+# `base64` is the version `tonic` depends on, so there is one copy of it.
+base64 = { version = "0.22", optional = true }
+clap = { version = "4", features = ["derive", "env"], optional = true }
+# `lz4` and `minicbor` decode the payloads of the blocks. `half` is for the floats of 16 bits,
+# which a CBOR encoder writes when it's the shortest form of a float.
+lz4 = { version = "1", optional = true }
+minicbor = { version = "2", features = ["half", "std"], optional = true }
+# `raw_value` puts the JSON of a block into the output as it is.
+serde_json = { version = "1", features = ["raw_value"], optional = true }
+
 prost = "0.14"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
@@ -31,8 +54,9 @@ tonic-prost = "0.14"
 
 [dev-dependencies]
 anyhow = "1"
-# Enables the server side of the protocol for the mocks of the block service in the tests.
-block-client-rs = { path = ".", features = ["server"] }
+# Enables the server side of the protocol for the mocks of the block service in the tests, and
+# the `block-fetcher` binary, so the tests and the lints cover it without extra flags.
+block-client-rs = { path = ".", features = ["cli", "server"] }
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 serde_json = "1"
@@ -44,6 +68,15 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "tim
 tonic = { version = "0.14", default-features = false, features = ["router", "server", "tls-native-roots"] }
 # Generates the code of the protocol in the `proto` test.
 tonic-prost-build = "0.14"
+
+[[bin]]
+name = "block-fetcher"
+required-features = ["cli"]
+
+# Runs the `block-fetcher` binary.
+[[test]]
+name = "block_fetcher"
+required-features = ["cli"]
 
 [lints.rust]
 # The whole public API is documented: CI publishes the documentation.
