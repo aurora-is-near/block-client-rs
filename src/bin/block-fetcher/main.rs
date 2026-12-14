@@ -632,9 +632,10 @@ async fn fetch_block(reader: &BlockReader, args: &Args, height: u64) -> Result<u
 /// The blocks of the stream may be removed after this check, while the range is being fetched:
 /// [`RangeBlocks`] deals with that.
 ///
-/// The destination isn't touched until all of that is checked and the first block is received and
-/// decoded. A failure after that leaves a part of the array in the destination, which isn't
-/// valid JSON.
+/// The destination isn't touched until all of that is checked and the stream has given its first
+/// block, which is decoded, or the service has finished it without blocks. Such a range is saved
+/// as well: an empty array replaces the previous content of a file. A failure after that leaves
+/// a part of the array in the destination, which isn't valid JSON.
 async fn fetch_range(
     reader: &BlockReader,
     args: &Args,

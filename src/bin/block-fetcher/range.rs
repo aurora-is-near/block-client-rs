@@ -1,12 +1,18 @@
 //! Reading of the blocks of a range from a stream of the service, which may lose blocks while
 //! the range is being read.
 //!
-//! The service ends the stream of a range when it sees a block above the range. The blocks of
-//! a stream are removed as they get old, from the earliest one. If the blocks of the range are
-//! removed before they are sent, there may be no block above the range until a new one is written,
-//! and the service keeps the stream open without a word. So a wait for a block can't be endless,
-//! and it can't be just limited either: a large block on a slow connection takes its time.
-//! The service is asked for its streams instead: a *check*.
+//! The service finishes the stream of a range at once after it has sent the block with the last
+//! height of the range. If there is no block with this height, it finishes the stream when it
+//! sees a block above the range. A range is over only when the service has finished its stream:
+//! a received block with the last height isn't taken for the end of the range, the stream is
+//! read until the service finishes it.
+//!
+//! The blocks of a stream are removed as they get old, from the earliest one. If the blocks of
+//! the range are removed before they are sent, there may be no block above the range until a new
+//! one is written, and the service keeps the stream open without a word: it waits for that
+//! block. So a wait for a block can't be endless, and it can't be just limited either: a large
+//! block on a slow connection takes its time. The service is asked for its streams instead:
+//! a *check*.
 //!
 //! [`RangeBlocks`] is the one place which waits for anything while a range is read: all the waits
 //! are the branches of one `select!` in [`RangeBlocks::next`]. Its rules:

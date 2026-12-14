@@ -2,9 +2,11 @@
 
 mod common;
 
+use std::io::Read;
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -14,12 +16,12 @@ use block_client_rs::proto::receive_blocks_request::{StartPolicy, StopPolicy};
 use common::{
     AFTER_GAP_STREAM_NAME, BROKEN_AFTER_GAP_STREAM_NAME, BROKEN_STREAM_NAME, CUT_STREAM_NAME,
     EMPTY_STREAM_NAME, EXPIRED_HEIGHT, EXPIRED_STREAM_NAME, FAILING_STREAM_NAME,
-    FUTURE_STREAM_NAME, MISSING_MESSAGE_HEIGHT, MIXED_STREAM_NAME, NEAR_STREAM_NAME,
-    OTHER_STREAM_ORIGIN, SHRUNK_STREAM_NAME, SILENT_STREAM_NAME, SLOW_END_STREAM_NAME,
-    SLOW_SPARSE_STREAM_NAME, SLOW_STREAM_DELAY, SLOW_STREAM_NAME, SPARSE_ABSENT_HEIGHT,
-    SPARSE_EARLIEST_HEIGHT, SPARSE_LATEST_HEIGHT, SPARSE_STREAM_NAME, STALLED_STREAM_NAME,
-    STREAM_NAME, STREAM_ORIGIN, TOKEN, TWIN_STREAM_NAME, UNFINISHED_STREAM_NAME, block_json,
-    in_time, near_block_json, payload, spawn_service,
+    FUTURE_STREAM_NAME, HELD_END_STREAM_NAME, HELD_SPARSE_STREAM_NAME, MISSING_MESSAGE_HEIGHT,
+    MIXED_STREAM_NAME, NEAR_STREAM_NAME, OTHER_STREAM_ORIGIN, SHRUNK_STREAM_NAME,
+    SILENT_STREAM_NAME, SLOW_END_STREAM_NAME, SLOW_SPARSE_STREAM_NAME, SLOW_STREAM_DELAY,
+    SLOW_STREAM_NAME, SPARSE_ABSENT_HEIGHT, SPARSE_EARLIEST_HEIGHT, SPARSE_LATEST_HEIGHT,
+    SPARSE_STREAM_NAME, STALLED_STREAM_NAME, STREAM_NAME, STREAM_ORIGIN, TIMEOUT, TOKEN,
+    TWIN_STREAM_NAME, UNFINISHED_STREAM_NAME, block_json, near_block_json, payload, spawn_service,
 };
 use serde_json::{Value, json};
 
@@ -32,10 +34,12 @@ const BLOCK_TIMEOUT: &str = "200ms";
 /// How long a request for the streams of the service isn't answered in the tests of the checks
 /// which are late: much longer than a test lasts.
 const LATE_LIST: Duration = Duration::from_secs(4);
-/// The interval of the checks, and how long a check is answered, in the tests where a check is
-/// started before the next event of a slow stream and answered after it, in its time.
-const LATE_INTERVAL: Duration = Duration::from_millis(400);
-const LATE_ANSWER: Duration = Duration::from_millis(250);
+/// The interval of the checks in the tests where the service sends the next event of a stream
+/// when a check is started and answers the check after that. It's also the time the check has
+/// to be answered in, so it's longer than `CHECK_INTERVAL`: these tests need the answer.
+const HELD_INTERVAL: Duration = Duration::from_millis(400);
+/// How often a run of the utility is asked if it's over.
+const EXIT_POLL: Duration = Duration::from_millis(5);
 /// The interval of `with_check_interval`.
 const CHECK_INTERVAL: Duration = Duration::from_millis(100);
 /// Exit code of a failed run.
@@ -106,17 +110,85 @@ fn command(arguments: &[String]) -> Command {
     command
 }
 
-/// Runs the utility to its end. The mock of the service works in the meantime.
-async fn finish(mut command: Command) -> Finished {
-    let output = in_time(tokio::task::spawn_blocking(move || command.output()))
-        .await
-        .unwrap()
-        .unwrap();
+/// A run of the utility which isn't over in its time, so its process is killed.
+#[derive(Debug)]
+struct Killed {
+    /// What the killed process has ended with.
+    status: ExitStatus,
+    /// What the utility has printed before it's killed.
+    stdout: String,
+    stderr: String,
+}
 
-    Finished {
-        code: output.status.code(),
-        stdout: String::from_utf8(output.stdout).unwrap(),
-        stderr: String::from_utf8(output.stderr).unwrap(),
+/// Runs the utility to its end. The mock of the service works in the meantime.
+///
+/// Fails the test instead of hanging if the run isn't over in `TIMEOUT`.
+async fn finish(command: Command) -> Finished {
+    match finish_in(command, TIMEOUT).await {
+        Ok(finished) => finished,
+        Err(killed) => panic!("the utility isn't over in {TIMEOUT:?}: {killed:?}"),
+    }
+}
+
+/// Runs the utility to its end, which has to come in the given time. The process of a run
+/// which lasts longer is killed and waited for, so nothing of it is left when the test fails:
+/// a wait for the output of a process which never ends would never end either.
+async fn finish_in(mut command: Command, time: Duration) -> Result<Finished, Killed> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Both streams are read while the utility works: it would wait for a reader of a pipe
+    // which is full.
+    let stdout = read_in_background(child.stdout.take().unwrap());
+    let stderr = read_in_background(child.stderr.take().unwrap());
+    let status = exit_status(&mut child, time).await;
+    // The process is over, and so are its streams.
+    let stdout = stdout.join().unwrap();
+    let stderr = stderr.join().unwrap();
+
+    match status {
+        Ok(status) => Ok(Finished {
+            code: status.code(),
+            stdout: String::from_utf8(stdout).unwrap(),
+            stderr: String::from_utf8(stderr).unwrap(),
+        }),
+        Err(status) => Err(Killed {
+            status,
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        }),
+    }
+}
+
+/// Reads a stream of a process to its end in a thread of its own.
+fn read_in_background(mut stream: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+
+        stream.read_to_end(&mut bytes).unwrap();
+        bytes
+    })
+}
+
+/// Waits for the end of a process, which has to come in the given time. A process which isn't
+/// over by then is killed and waited for: the error is what it has ended with.
+async fn exit_status(child: &mut Child, time: Duration) -> Result<ExitStatus, ExitStatus> {
+    let deadline = Instant::now() + time;
+
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Ok(status);
+        }
+
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            return Err(child.wait().unwrap());
+        }
+
+        tokio::time::sleep(EXIT_POLL).await;
     }
 }
 
@@ -206,6 +278,49 @@ fn saved_near_block(height: u64) -> Value {
 
 fn parse(json: &str) -> Value {
     serde_json::from_str(json).unwrap_or_else(|error| panic!("{error}: {json}"))
+}
+
+/// A run which never ends must not hang its test: its process is killed when its time is over,
+/// and the test gets what the utility has printed by then.
+#[tokio::test]
+async fn run_which_is_not_over_in_time_is_killed() {
+    const TIME: Duration = Duration::from_secs(1);
+
+    // The check of the start of the range always fails and there is no `--block-timeout`, so
+    // the utility repeats the check forever. It tells that once.
+    let service = spawn_service();
+    let blocks = format!("{SPARSE_ABSENT_HEIGHT}-{}", SPARSE_ABSENT_HEIGHT + 1);
+    let endless = with_check_interval(arguments(service.addr, SPARSE_STREAM_NAME, &blocks));
+
+    service.later_lists.fail();
+
+    let started = Instant::now();
+    let killed = finish_in(command(&endless), TIME).await.unwrap_err();
+
+    assert!(started.elapsed() >= TIME, "{:?}", started.elapsed());
+    assert!(!killed.status.success(), "{killed:?}");
+    // The process hasn't ended itself.
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&killed.status),
+        Some(9),
+        "{killed:?}"
+    );
+    assert!(
+        killed
+            .stderr
+            .starts_with("warning: the start of the range isn't checked yet: "),
+        "{killed:?}"
+    );
+    assert_eq!(killed.stdout, "");
+
+    // A run which is over in its time isn't touched.
+    let finished = finish_in(command(&arguments(service.addr, STREAM_NAME, "42")), TIME)
+        .await
+        .unwrap();
+
+    finished.assert_success();
+    assert_eq!(parse(&finished.stdout), saved_block(42));
 }
 
 #[tokio::test]
@@ -785,11 +900,10 @@ async fn height_without_a_block_is_not_a_lost_block_when_the_earliest_block_move
 }
 
 /// The same, but the block above the height without a block comes while the check is being
-/// made. What the check finds isn't lost: it's about the height which is already skipped.
+/// made: the service sends it when it gets the request of the check, and answers the request
+/// after that. What the check finds isn't lost: it's about the height which is already skipped.
 #[tokio::test]
 async fn answer_of_a_check_is_used_for_the_heights_skipped_while_it_was_made() {
-    assert!(LATE_INTERVAL < SLOW_STREAM_DELAY && SLOW_STREAM_DELAY < LATE_INTERVAL + LATE_ANSWER);
-
     // The earliest block of the stream when the check is answered: the block which is received
     // meanwhile, and the one above it. The received block isn't the one the output may lack.
     for earliest in [3, 4] {
@@ -797,16 +911,15 @@ async fn answer_of_a_check_is_used_for_the_heights_skipped_while_it_was_made() {
         let path = output_path("late_answer.json");
         let arguments = with_interval(
             with_output(
-                arguments(service.addr, SLOW_SPARSE_STREAM_NAME, "1-3"),
+                arguments(service.addr, HELD_SPARSE_STREAM_NAME, "1-3"),
                 &path,
             ),
-            LATE_INTERVAL,
+            HELD_INTERVAL,
         );
 
         service
             .later_lists
-            .set_heights(SLOW_SPARSE_STREAM_NAME, earliest, 5);
-        service.later_lists.delay(LATE_ANSWER);
+            .set_heights(HELD_SPARSE_STREAM_NAME, earliest, 5);
 
         let finished = fetch(&arguments).await;
 
@@ -821,7 +934,7 @@ async fn answer_of_a_check_is_used_for_the_heights_skipped_while_it_was_made() {
                 "{}2 block(s) written to `{}`\n",
                 may_lack(
                     "the block with the height 2",
-                    &earliest_is(SLOW_SPARSE_STREAM_NAME, earliest)
+                    &earliest_is(HELD_SPARSE_STREAM_NAME, earliest)
                 ),
                 path.display()
             )
@@ -861,14 +974,15 @@ async fn heights_a_stream_is_finished_without_during_a_check_are_warned_about() 
     );
 
     // The check is answered when the stream is already finished: the blocks are above the range.
+    // The service finishes the stream when it gets the request of the check, and answers
+    // the request after that.
     let service = spawn_service();
     let answered = with_interval(
-        with_output(arguments(service.addr, SLOW_END_STREAM_NAME, "1-3"), &path),
-        LATE_INTERVAL,
+        with_output(arguments(service.addr, HELD_END_STREAM_NAME, "1-3"), &path),
+        HELD_INTERVAL,
     );
 
-    service.later_lists.set_heights(SLOW_END_STREAM_NAME, 4, 5);
-    service.later_lists.delay(LATE_ANSWER);
+    service.later_lists.set_heights(HELD_END_STREAM_NAME, 4, 5);
 
     let finished = fetch(&answered).await;
 
@@ -881,7 +995,7 @@ async fn heights_a_stream_is_finished_without_during_a_check_are_warned_about() 
         finished.stderr,
         may_lack(
             "the blocks with the heights 2-3",
-            &earliest_is(SLOW_END_STREAM_NAME, 4)
+            &earliest_is(HELD_END_STREAM_NAME, 4)
         ) + &written
     );
 }

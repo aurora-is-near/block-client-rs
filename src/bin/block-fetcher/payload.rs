@@ -11,6 +11,9 @@
 //!   | `PAYLOAD_NEAR_BLOCK_V2`   | A byte string: the JSON of the block compressed with LZ4  |
 //!   | `PAYLOAD_AURORA_BLOCK_V2` | The block itself as a CBOR item, which is converted       |
 //!
+//!   The byte string of a NEAR block is one LZ4 frame and nothing else: bytes after the frame,
+//!   e.g. one more frame, are an error, they aren't dropped.
+//!
 //! Nothing of the envelope is used, so the envelope only has to be a valid CBOR item. The version
 //! isn't checked either.
 //!
@@ -37,6 +40,9 @@ use serde_json::value::RawValue;
 const MAX_DECOMPRESSED_SIZE: usize = 1024 * 1024 * 1024;
 /// How deep the items of a CBOR item may be nested: the converter is recursive.
 const MAX_DEPTH: usize = 128;
+/// What is put before the Base64 of a negative bignum, as RFC 8949 advises: the alphabet of
+/// Base64 doesn't have it, so such a string is never the one of a positive bignum or of bytes.
+const NEGATIVE_BIGNUM: &str = "~";
 
 /// Why a payload isn't decoded.
 #[derive(Debug, thiserror::Error)]
@@ -65,6 +71,9 @@ pub enum DecodeError {
     /// The payload of a NEAR block isn't a complete LZ4 frame.
     #[error("the payload isn't an LZ4 frame: {0}")]
     Lz4(io::Error),
+    /// The payload of a NEAR block goes on after its LZ4 frame, e.g. with one more frame.
+    #[error("the payload has bytes after its LZ4 frame")]
+    AfterFrame,
     /// The payload of a NEAR block is decompressed to more than [`MAX_DECOMPRESSED_SIZE`].
     #[error("the decompressed payload is larger than {MAX_DECOMPRESSED_SIZE} bytes")]
     TooLarge,
@@ -235,7 +244,7 @@ fn skip_tags(decoder: &mut Decoder<'_>) -> Result<(), CborError> {
     Ok(())
 }
 
-/// Decompresses an LZ4 frame.
+/// Decompresses an LZ4 frame. The bytes have to be the frame and nothing else.
 fn decompress(compressed: &[u8]) -> Result<Vec<u8>, DecodeError> {
     // The JSON of a block is about ten times larger than its frame.
     let capacity = compressed
@@ -243,7 +252,12 @@ fn decompress(compressed: &[u8]) -> Result<Vec<u8>, DecodeError> {
         .saturating_mul(10)
         .min(MAX_DECOMPRESSED_SIZE);
     let mut decompressed = Vec::with_capacity(capacity);
-    let mut decoder = lz4::Decoder::new(compressed).map_err(DecodeError::Lz4)?;
+    // The decoder stops at the end of the frame, and what it returns of its input tells nothing
+    // about the bytes after the frame: it reads ahead, so it may have taken them as well. So
+    // the last byte is given to it apart from the others. The decoder asks for more only when
+    // the frame isn't over yet, so it takes this byte only if the frame goes on to it.
+    let (before_last, last) = compressed.split_at(compressed.len().saturating_sub(1));
+    let mut decoder = lz4::Decoder::new(before_last.chain(last)).map_err(DecodeError::Lz4)?;
     let limit = u64::try_from(MAX_DECOMPRESSED_SIZE).unwrap_or(u64::MAX);
 
     // One byte above the limit is enough to know that the limit is exceeded.
@@ -257,7 +271,15 @@ fn decompress(compressed: &[u8]) -> Result<Vec<u8>, DecodeError> {
     }
 
     // A frame which is cut is read without an error, but it isn't finished.
-    decoder.finish().1.map_err(DecodeError::Lz4)?;
+    let (compressed, finished) = decoder.finish();
+
+    finished.map_err(DecodeError::Lz4)?;
+
+    let (_, last) = compressed.into_inner();
+
+    if !last.is_empty() {
+        return Err(DecodeError::AfterFrame);
+    }
 
     Ok(decompressed)
 }
@@ -296,6 +318,10 @@ impl BytesEncoding {
 /// - a byte string is a string of its Base64 with the URL-safe alphabet and without padding.
 ///   Tags 22 and 23 change that to Base64 with padding and to hexadecimal digits for all
 ///   the byte strings of the tagged item, and tag 21 asks for the default;
+/// - a bignum, which is a byte string with tag 2 or 3, is always written in the default
+///   encoding, and [`NEGATIVE_BIGNUM`] is put before a negative one, the one with tag 3: its
+///   sign isn't lost. A tag of a bignum is for the byte string it's a tag of, not for the items
+///   of an array or a map;
 /// - `undefined` is `null`, and the other tags are ignored.
 ///
 /// What JSON can't represent is an error: a float which isn't finite, a simple value.
@@ -312,12 +338,18 @@ fn write_json(
         return Err(unsupported(decoder, "the items are nested too deep"));
     }
 
-    // The tags of the item: the last tag of the encoding of the bytes is the closest one.
+    // What is put before the bytes of the item if it's a bignum.
+    let mut bignum = None;
+
+    // The tags of the item: the last tag of the encoding of the bytes is the closest one, and
+    // so is the last tag of a bignum.
     while decoder.datatype()? == Type::Tag {
         match IanaTag::try_from(decoder.tag()?) {
             Ok(IanaTag::ToBase64Url) => encoding = BytesEncoding::Base64Url,
             Ok(IanaTag::ToBase64) => encoding = BytesEncoding::Base64,
             Ok(IanaTag::ToBase16) => encoding = BytesEncoding::Base16,
+            Ok(IanaTag::PosBignum) => bignum = Some(""),
+            Ok(IanaTag::NegBignum) => bignum = Some(NEGATIVE_BIGNUM),
             _ => {}
         }
     }
@@ -354,9 +386,13 @@ fn write_json(
         }
         Type::Bytes | Type::BytesIndef => {
             let bytes = byte_string(decoder)?;
+            // A bignum doesn't follow the tags of an encoding.
+            let (sign, encoding) =
+                bignum.map_or(("", encoding), |sign| (sign, BytesEncoding::Base64Url));
 
-            // The alphabets of the encodings have nothing to escape.
+            // Neither the alphabets of the encodings nor the sign have anything to escape.
             json.push('"');
+            json.push_str(sign);
             json.push_str(&encoding.encode(&bytes));
             json.push('"');
         }
@@ -450,7 +486,7 @@ pub mod tests {
     use minicbor::data::Tag;
     use minicbor::encode::Error as EncodeError;
 
-    use super::{DecodeError, MAX_DEPTH, decode, near_block_json, near_payload};
+    use super::{DecodeError, MAX_DEPTH, decode, decompress, near_block_json, near_payload};
 
     type EncodeResult = Result<(), EncodeError<Infallible>>;
 
@@ -516,15 +552,34 @@ pub mod tests {
 
     /// Compresses the data to an LZ4 frame without checksums of the blocks.
     fn compress(data: &[u8]) -> Vec<u8> {
-        let mut encoder = lz4::EncoderBuilder::new()
-            .block_checksum(lz4::liblz4::BlockChecksum::NoBlockChecksum)
-            .build(Vec::new())
-            .unwrap();
+        let mut frame = lz4::EncoderBuilder::new();
+
+        frame.block_checksum(lz4::liblz4::BlockChecksum::NoBlockChecksum);
+        compress_with(&frame, data)
+    }
+
+    /// Compresses the data to an LZ4 frame with the settings.
+    fn compress_with(frame: &lz4::EncoderBuilder, data: &[u8]) -> Vec<u8> {
+        let mut encoder = frame.build(Vec::new()).unwrap();
 
         std::io::copy(&mut std::io::Cursor::new(data), &mut encoder).unwrap();
         let (compressed, result) = encoder.finish();
         result.unwrap();
         compressed
+    }
+
+    /// Bytes which aren't compressed: a frame of them is as long as they are.
+    fn noise(len: usize) -> Vec<u8> {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state.to_le_bytes()[0]
+            })
+            .collect()
     }
 
     fn hex(hex: &str) -> Vec<u8> {
@@ -750,6 +805,93 @@ pub mod tests {
         ));
     }
 
+    /// The decoder of the frames stops at the end of a frame, so what follows the frame would
+    /// be dropped without a word, e.g. the blocks of the next frames.
+    #[test]
+    fn bytes_after_the_lz4_frame_are_rejected() {
+        use lz4::liblz4::{BlockChecksum, BlockSize, ContentChecksum};
+
+        let mut with_checksums = lz4::EncoderBuilder::new();
+        let mut small_blocks = lz4::EncoderBuilder::new();
+
+        with_checksums
+            .block_checksum(BlockChecksum::BlockChecksumEnabled)
+            .checksum(ContentChecksum::ChecksumEnabled);
+        small_blocks
+            .block_checksum(BlockChecksum::NoBlockChecksum)
+            .checksum(ContentChecksum::NoChecksum)
+            .block_size(BlockSize::Max64KB);
+
+        // The frames of one block and of several ones, shorter and longer than what the decoder
+        // reads at once, with a block and a checksum at their ends.
+        let contents = [
+            Vec::new(),
+            GOLDEN_JSON.as_bytes().to_vec(),
+            b"[1]".repeat(100_000),
+            noise(31 * 1024),
+            noise(200_000),
+        ];
+        let frames: Vec<(Vec<u8>, &Vec<u8>)> = contents
+            .iter()
+            .flat_map(|content| {
+                [&with_checksums, &small_blocks]
+                    .map(|frame| (compress_with(frame, content), content))
+            })
+            .collect();
+        let second_frame = compress(GOLDEN_JSON.as_bytes());
+        let tails = [
+            vec![0],
+            vec![0; 4],
+            vec![0xff; 11],
+            // The start of a frame, a whole frame, and more than the decoder reads at once.
+            second_frame[..4].to_vec(),
+            second_frame,
+            noise(40_000),
+        ];
+
+        for (frame, content) in &frames {
+            // The frame alone is the whole payload.
+            assert_eq!(decompress(frame).unwrap(), **content);
+
+            for tail in &tails {
+                let longer = [frame.as_slice(), tail].concat();
+                let result = decompress(&longer);
+
+                // The content isn't printed: it's long.
+                assert!(
+                    matches!(result, Err(DecodeError::AfterFrame)),
+                    "a frame of {} bytes and {} bytes after it: {:?}",
+                    frame.len(),
+                    tail.len(),
+                    result.map(|content| content.len())
+                );
+            }
+
+            // A frame without its end isn't taken for a frame with something after it.
+            for cut in [1, 2, 4, 5, frame.len() - 1] {
+                let result = decompress(&frame[..frame.len() - cut]);
+
+                assert!(
+                    matches!(result, Err(DecodeError::Lz4(_))),
+                    "a frame of {} bytes without its last {cut}: {:?}",
+                    frame.len(),
+                    result.map(|content| content.len())
+                );
+            }
+        }
+
+        // The whole way of a payload: both frames are in the byte string of the message.
+        let two_frames = [compress(b"{\"a\":1}"), compress(b"{\"b\":2}")].concat();
+        let payload = message(&envelope(NEAR_BLOCK_EVENT, 42), &byte_string(&two_frames));
+        let error = decode(&block(Format::PayloadNearBlockV2, payload)).unwrap_err();
+
+        assert!(matches!(error, DecodeError::AfterFrame), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "the payload has bytes after its LZ4 frame"
+        );
+    }
+
     #[test]
     fn aurora_block_is_converted_from_cbor() {
         let block_item = cbor(|encoder| {
@@ -808,6 +950,91 @@ pub mod tests {
             Ok(())
         });
         assert_eq!(aurora_json(&nested).unwrap(), r#"["FBFFFE","+//+"]"#);
+    }
+
+    /// A positive and a negative bignums with the same bytes are different numbers, so they are
+    /// different strings. The bytes which aren't a bignum are written as they were.
+    #[test]
+    fn bignums_of_an_aurora_block_keep_their_sign() {
+        // 2^64 as a positive bignum, and -2^64 - 1 as a negative one.
+        let bytes = [1, 0, 0, 0, 0, 0, 0, 0, 0];
+        let tagged = |tags: &[u64], bytes: &[u8]| {
+            cbor(|encoder| {
+                for tag in tags {
+                    encoder.tag(Tag::new(*tag))?;
+                }
+                encoder.bytes(bytes).map(|_| ())
+            })
+        };
+
+        assert_eq!(
+            aurora_json(&tagged(&[], &bytes)).unwrap(),
+            r#""AQAAAAAAAAAA""#
+        );
+        assert_eq!(
+            aurora_json(&tagged(&[2], &bytes)).unwrap(),
+            r#""AQAAAAAAAAAA""#
+        );
+        assert_eq!(
+            aurora_json(&tagged(&[3], &bytes)).unwrap(),
+            r#""~AQAAAAAAAAAA""#
+        );
+
+        // A bignum of chunks, and the ones without bytes: zero and -1.
+        let chunks = cbor(|encoder| {
+            encoder.tag(Tag::new(3))?.begin_bytes()?;
+            encoder.bytes(&bytes[..1])?.bytes(&bytes[1..])?.end()?;
+            Ok(())
+        });
+
+        assert_eq!(aurora_json(&chunks).unwrap(), r#""~AQAAAAAAAAAA""#);
+        assert_eq!(aurora_json(&tagged(&[2], &[])).unwrap(), r#""""#);
+        assert_eq!(aurora_json(&tagged(&[3], &[])).unwrap(), r#""~""#);
+
+        // A bignum is written in the default encoding whatever the tags of an encoding are,
+        // the tags which are ignored don't hide it, and the closest tag of a bignum wins.
+        let bytes = [0xfb, 0xff, 0xfe];
+
+        for (tags, json) in [
+            (&[22, 2][..], r#""-__-""#),
+            (&[23, 3], r#""~-__-""#),
+            (&[3, 22], r#""~-__-""#),
+            (&[3, 1000], r#""~-__-""#),
+            (&[2, 3], r#""~-__-""#),
+            (&[3, 2], r#""-__-""#),
+        ] {
+            assert_eq!(
+                aurora_json(&tagged(tags, &bytes)).unwrap(),
+                json,
+                "{tags:?}"
+            );
+        }
+
+        // In a block: the bytes next to the bignums follow the tag of their encoding, and a tag
+        // of a bignum isn't for the items of an array or a map.
+        let block_item = cbor(|encoder| {
+            encoder.tag(Tag::new(23))?.map(5)?;
+            encoder.str("positive")?.tag(Tag::new(2))?.bytes(&bytes)?;
+            encoder.str("negative")?.tag(Tag::new(3))?.bytes(&bytes)?;
+            encoder.str("bytes")?.bytes(&bytes)?;
+            encoder.str("array")?.tag(Tag::new(3))?.array(1)?;
+            encoder.bytes(&bytes)?;
+            encoder.str("map")?.tag(Tag::new(3))?.map(1)?;
+            encoder.str("bytes")?.bytes(&bytes)?;
+            Ok(())
+        });
+
+        assert_eq!(
+            aurora_json(&block_item).unwrap(),
+            r#"{"positive":"-__-","negative":"~-__-","bytes":"FBFFFE","array":["FBFFFE"],"#
+                .to_owned()
+                + r#""map":{"bytes":"FBFFFE"}}"#
+        );
+
+        // A tag of a bignum doesn't make a number of what isn't bytes.
+        let not_bytes = cbor(|encoder| encoder.tag(Tag::new(3))?.u8(5).map(|_| ()));
+
+        assert_eq!(aurora_json(&not_bytes).unwrap(), "5");
     }
 
     #[test]

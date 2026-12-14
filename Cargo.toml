@@ -35,7 +35,7 @@ cli = [
 [dependencies]
 # The dependencies of the `block-fetcher` binary, see the `cli` feature.
 # `base64` is the version `tonic` depends on, so there is one copy of it.
-base64 = { version = "0.22", optional = true }
+base64 = { version = "0.23", optional = true }
 clap = { version = "4", features = ["derive", "env"], optional = true }
 # `lz4` and `minicbor` decode the payloads of the blocks. `half` is for the floats of 16 bits,
 # which a CBOR encoder writes when it's the shortest form of a float.

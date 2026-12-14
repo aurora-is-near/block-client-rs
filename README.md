@@ -773,15 +773,21 @@ interpreted. The rest depends on the format of the block:
 
 | Format                    | The payload of the message of the bus  | `payload` in the saved JSON                        |
 |---------------------------|-----------------------------------------|----------------------------------------------------|
-| `PAYLOAD_NEAR_BLOCK_V2`   | A byte string: an LZ4 frame             | The decompressed JSON of the block, as its producer has written it: neither the order of the keys nor the numbers are changed |
+| `PAYLOAD_NEAR_BLOCK_V2`   | A byte string: one LZ4 frame            | The decompressed JSON of the block, as its producer has written it: neither the order of the keys nor the numbers are changed |
 | `PAYLOAD_AURORA_BLOCK_V2` | The block as a CBOR item                | The item converted to JSON, see below              |
 | The other formats         |                                         | An error                                           |
+
+The byte string of a NEAR block has to be one LZ4 frame and nothing else: bytes after the frame, e.g. one more
+frame, are an error, they aren't dropped.
 
 A CBOR item is converted as [RFC 8949](https://www.rfc-editor.org/rfc/rfc8949.html#name-converting-from-cbor-to-jso)
 advises. The keys of a map stay in their order, and an integer key becomes a string. A byte string becomes
 a string of its Base64 with the URL-safe alphabet and without padding; tags 22 and 23 ask for Base64 with padding
-and for hexadecimal digits instead. The other tags are ignored, and `undefined` becomes `null`. What JSON can't
-represent is an error: a float which isn't finite, a repeated key, a key which is neither a text nor an integer.
+and for hexadecimal digits instead. A bignum, which is a byte string with tag 2 or 3, is always written in
+the first of these encodings, and a negative one, with tag 3, has `~` before it, so its sign isn't lost:
+the bignums of the bytes `01 00 00 00 00 00 00 00 00` are `"AQAAAAAAAAAA"` and `"~AQAAAAAAAAAA"`. The other tags
+are ignored, and `undefined` becomes `null`. What JSON can't represent is an error: a float which isn't finite,
+a repeated key, a key which is neither a text nor an integer.
 
 A payload which can't be decoded is an error, also if it's a block in the middle of a range: it's never saved in
 another way than it's asked for. That includes a payload the service has compressed: the utility doesn't allow
@@ -807,11 +813,16 @@ A stream of blocks is opened only for a range which is checked against the strea
 
 #### Blocks removed while a range is being fetched
 
+A range is over when the service finishes its stream: the utility doesn't end it itself, also when it has received
+the block with the last height of the range. The service finishes the stream at once after it has sent the block
+with the last height. If there is no block with this height, it finishes the stream when it sees a block above
+the range, and it waits for such a block if there is none yet.
+
 The service removes the blocks of a stream as they get old, from the earliest one, and that may happen to
-the blocks of a range after the check. The service ends the stream of a range when it sees a block above the range,
-so without the removed blocks it may keep the stream open and send nothing. So the utility asks the service for
-its streams again while a range is being fetched: it *checks* the stream. The stream of blocks is read all
-the time, also while a check is made, and an error of it ends the range at once.
+the blocks of a range after the check. Without the removed blocks the service may keep the stream open and send
+nothing: it waits for a block above the range. So the utility asks the service for its streams again while a range
+is being fetched: it *checks* the stream. The stream of blocks is read all the time, also while a check is made,
+and an error of it ends the range at once.
 
 - **The start of the range.** Unless the first received block has the first height of the range, the stream is
   checked when this block is received: the range fails if the earliest block is above its first height now,
@@ -857,9 +868,11 @@ error: failed to fetch block 42 of the stream `my_stream`: the service returned 
 error: block 200 is outside of the stream `my_stream`, which has the blocks from 1 to 150
 ```
 
-The output isn't touched until a block is received and decoded: a failure before that, e.g. a rejected range,
-leaves an existing file as it is. If a stream of a range fails later, the output has a part of the array, which
-isn't valid JSON, and the error tells how many blocks are written.
+The output is opened, and an existing file is emptied, when there is something to write: a block is received and
+decoded, or the service has finished a range without blocks. Such a range isn't a failure: it's saved as an empty
+array, `[]`, which replaces the previous content of the file. A failure before the output is opened, e.g.
+a rejected range, leaves an existing file as it is. If a stream of a range fails later, the output has a part of
+the array, which isn't valid JSON, and the error tells how many blocks are written.
 
 ## Examples
 

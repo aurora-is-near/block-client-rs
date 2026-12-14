@@ -38,7 +38,7 @@ use block_client_rs::proto::{
     get_block_message_response, get_cursor_position_response, list_block_streams_response,
 };
 use minicbor::Encoder;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt as _};
 use tonic::transport::Server;
@@ -104,6 +104,13 @@ pub const SLOW_SPARSE_STREAM_NAME: &str = "slow_sparse_stream";
 /// The stream of `SLOW_STREAM_NAME` which has only its first message: it's finished
 /// `SLOW_STREAM_DELAY` after the message.
 pub const SLOW_END_STREAM_NAME: &str = "slow_end_stream";
+/// The stream of `SLOW_SPARSE_STREAM_NAME` whose second message isn't sent in its time: it's sent
+/// when the service is asked for its streams again, before that request is answered. So
+/// the message comes while the request is being made, whatever the delays are.
+pub const HELD_SPARSE_STREAM_NAME: &str = "held_sparse_stream";
+/// The stream of `SLOW_END_STREAM_NAME` which is finished in the same way: when the service is
+/// asked for its streams again, before that request is answered.
+pub const HELD_END_STREAM_NAME: &str = "held_end_stream";
 /// The stream of `STREAM_NAME` which has no message with the start target of a request: it sends
 /// the two messages above the target, `AFTER_GAP_STREAM_DELAY` after each other, and is finished
 /// after the same time.
@@ -132,7 +139,8 @@ pub const REQUEST_ID: &str = "66e1a2b3c4d5e6f7";
 pub const CURSOR_HEIGHT: u64 = 77;
 pub const CURSOR_SHARD_ID: u64 = 5;
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a test waits for what it expects to happen.
+pub const TIMEOUT: Duration = Duration::from_secs(5);
 
 type BlocksResult = Result<ReceiveBlocksResponse, Status>;
 
@@ -151,6 +159,48 @@ pub struct MockService {
 /// the service after a range of blocks has been checked against the first list.
 #[derive(Default)]
 pub struct LaterLists(Mutex<LaterListsState>);
+
+/// The responses of the streams which are held until the streams of the service are listed
+/// again: every one is waited for by the task of its stream.
+#[derive(Default)]
+struct Held(Mutex<Vec<oneshot::Sender<Sent>>>);
+
+/// Tells that a held response is sent.
+type Sent = oneshot::Sender<()>;
+
+impl Held {
+    /// Waits until the streams of the service are listed again. Returns what tells that request
+    /// that the held response is sent, or `None` if the service is gone.
+    async fn listed(&self) -> Option<Sent> {
+        let (hold, released) = oneshot::channel();
+
+        self.0.lock().unwrap().push(hold);
+        released.await.ok()
+    }
+
+    /// Lets the held responses go and waits until every one of them is sent.
+    async fn release(&self) {
+        let held = std::mem::take(&mut *self.0.lock().unwrap());
+
+        for hold in held {
+            let (sent, is_sent) = oneshot::channel();
+
+            // The client of a stream may be gone: its response isn't waited for then.
+            if hold.send(sent).is_ok() {
+                let _ = is_sent.await;
+            }
+        }
+    }
+}
+
+/// When a response of a stream with timed responses is sent.
+#[derive(Clone, Copy)]
+enum Wait {
+    /// The time after the previous response.
+    Time(Duration),
+    /// When the streams of the service are listed again, before that request is answered.
+    LaterList,
+}
 
 #[derive(Default, Clone)]
 struct LaterListsState {
@@ -211,6 +261,7 @@ pub fn spawn_service() -> MockService {
                 requested: requested_sender,
                 listed: AtomicUsize::new(0),
                 later_lists: Arc::clone(&later_lists),
+                held: Arc::default(),
             }))
             .add_service(BlocksWriterServer::new(MockWriter {
                 written: written_sender,
@@ -341,6 +392,8 @@ struct MockProvider {
     /// How many times the streams have been listed.
     listed: AtomicUsize,
     later_lists: Arc<LaterLists>,
+    /// The responses of the streams which wait for the streams to be listed again.
+    held: Arc<Held>,
 }
 
 #[tonic::async_trait]
@@ -356,6 +409,10 @@ impl BlocksProvider for MockProvider {
             let mut streams = streams(first_list);
 
             if !first_list {
+                // The responses which wait for this request are sent before anything else is
+                // done with it: the client gets them before the answer.
+                self.held.release().await;
+
                 let (later, unavailable, delayed) = {
                     let mut later = self.later_lists.0.lock().unwrap();
                     let unavailable = later.unavailable > 0;
@@ -466,16 +523,7 @@ impl BlocksProvider for MockProvider {
         if authorized && !timed.is_empty() {
             let (responses, stream) = mpsc::channel(1);
 
-            tokio::spawn(async move {
-                for (delay, response) in timed {
-                    tokio::time::sleep(delay).await;
-
-                    // The client may be gone before the stream is over.
-                    if responses.send(response).await.is_err() {
-                        return;
-                    }
-                }
-            });
+            tokio::spawn(send_timed(timed, responses, Arc::clone(&self.held)));
 
             // The test may not be interested in the requests.
             let _ = self.requested.send(request);
@@ -563,35 +611,75 @@ impl BlocksProvider for MockProvider {
     }
 }
 
-/// The responses of the streams whose messages are sent in their time, each after its delay.
+/// Sends the responses of a stream in their time, each after its wait, until the client is gone.
+/// The channel of the responses has to have room for one response.
+async fn send_timed(
+    timed: Vec<(Wait, BlocksResult)>,
+    responses: mpsc::Sender<BlocksResult>,
+    held: Arc<Held>,
+) {
+    for (wait, response) in timed {
+        let sent = match wait {
+            Wait::Time(delay) => {
+                tokio::time::sleep(delay).await;
+                None
+            }
+            Wait::LaterList => match held.listed().await {
+                Some(sent) => Some(sent),
+                None => return,
+            },
+        };
+
+        if responses.send(response).await.is_err() {
+            return;
+        }
+
+        if let Some(sent) = sent {
+            // There is room in the channel again when the stream has taken the response to
+            // send it to the client.
+            if responses.reserve().await.is_err() {
+                return;
+            }
+
+            let _ = sent.send(());
+        }
+    }
+}
+
+/// The responses of the streams whose messages are sent in their time, each after its wait.
 /// The other streams have no such responses.
-fn timed_responses(stream_name: &str, start: u64) -> Vec<(Duration, BlocksResult)> {
+fn timed_responses(stream_name: &str, start: u64) -> Vec<(Wait, BlocksResult)> {
     let after = |step: u64| message(block(whole(start + step), None, None), false);
-    let at_once = Duration::ZERO;
+    let at_once = Wait::Time(Duration::ZERO);
+    let slow = Wait::Time(SLOW_STREAM_DELAY);
+    let after_gap = Wait::Time(AFTER_GAP_STREAM_DELAY);
 
     match stream_name {
         SLOW_STREAM_NAME => vec![
             (at_once, Ok(after(0))),
-            (SLOW_STREAM_DELAY, Ok(after(1))),
+            (slow, Ok(after(1))),
             (at_once, Ok(done())),
         ],
         SLOW_SPARSE_STREAM_NAME => vec![
             (at_once, Ok(after(0))),
-            (SLOW_STREAM_DELAY, Ok(after(2))),
+            (slow, Ok(after(2))),
             (at_once, Ok(done())),
         ],
-        SLOW_END_STREAM_NAME => vec![(at_once, Ok(after(0))), (SLOW_STREAM_DELAY, Ok(done()))],
+        SLOW_END_STREAM_NAME => vec![(at_once, Ok(after(0))), (slow, Ok(done()))],
+        HELD_SPARSE_STREAM_NAME => vec![
+            (at_once, Ok(after(0))),
+            (Wait::LaterList, Ok(after(2))),
+            (at_once, Ok(done())),
+        ],
+        HELD_END_STREAM_NAME => vec![(at_once, Ok(after(0))), (Wait::LaterList, Ok(done()))],
         AFTER_GAP_STREAM_NAME => vec![
             (at_once, Ok(after(1))),
-            (AFTER_GAP_STREAM_DELAY, Ok(after(2))),
-            (AFTER_GAP_STREAM_DELAY, Ok(done())),
+            (after_gap, Ok(after(2))),
+            (after_gap, Ok(done())),
         ],
         BROKEN_AFTER_GAP_STREAM_NAME => vec![
             (at_once, Ok(after(1))),
-            (
-                SLOW_STREAM_DELAY,
-                Err(Status::unavailable("backend is down")),
-            ),
+            (slow, Err(Status::unavailable("backend is down"))),
         ],
         _ => vec![],
     }
@@ -646,6 +734,8 @@ fn streams(first_list: bool) -> Vec<BlockStreamInfo> {
         stream(SLOW_STREAM_NAME, STREAM_ORIGIN, all),
         stream(SLOW_SPARSE_STREAM_NAME, STREAM_ORIGIN, all),
         stream(SLOW_END_STREAM_NAME, STREAM_ORIGIN, all),
+        stream(HELD_SPARSE_STREAM_NAME, STREAM_ORIGIN, all),
+        stream(HELD_END_STREAM_NAME, STREAM_ORIGIN, all),
         stream(AFTER_GAP_STREAM_NAME, STREAM_ORIGIN, all),
         stream(BROKEN_AFTER_GAP_STREAM_NAME, STREAM_ORIGIN, all),
     ]
