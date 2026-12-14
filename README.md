@@ -740,7 +740,7 @@ block-fetcher --url http://localhost:4300 --stream-name <STREAM> --blocks 100-20
 | `--blocks <BLOCKS>`        | A height, e.g. `42`, or an inclusive range of heights, e.g. `100-200`                    |
 | `-o`, `--output <FILE>`    | The file to save the blocks to; it's replaced if it exists. Stdout if it isn't given     |
 | `--raw`                    | Save the payloads as they are received, in Base64, instead of decoding them              |
-| `--check-interval <SECONDS>`| How long to wait for the next block of a range before checking that the stream still has the rest of the range; 30 seconds by default, a fraction is fine, e.g. `0.5` |
+| `--check-interval <SECONDS>`| How long to wait for the next block of a range before checking that the stream still has the rest of the range, and how long to wait for a block which is already sent if it hasn't; 30 seconds by default, a fraction is fine, e.g. `0.5` |
 | `--block-timeout <SECONDS>`| Fail a range if the next block of it isn't received in this time, whatever the reason is. Not set by default: a block is waited for as long as the stream has the rest of the range |
 | `--token <TOKEN>`          | The token, instead of the variable. Avoid it: a command line is visible to the other users of the machine in the list of the processes, and `cargo run` prints it |
 
@@ -830,8 +830,23 @@ and an error of it ends the range at once.
   memory and written when the check succeeds: nothing is written without it. A check which fails or isn't
   answered is repeated, with a warning.
 - **The rest of the range.** Every time no block is received for `--check-interval`, the stream is checked.
-  The range fails only if the stream has no height of the rest of the range and no block has come while the check
-  was made: the stream has no blocks, or its earliest block is above the range.
+  The stream has lost the rest of the range if it has no height of it: the stream has no blocks, or its earliest
+  block is above the range.
+- **A range which is lost doesn't fail at once.** A block which the service has sent before it was removed may
+  still be on its way, and the answer of the check may come before it. Such a block can't be requested again, so
+  the stream is read for `--check-interval` more, but not longer than `--block-timeout` lets. If a block comes,
+  the range goes on, whatever comes first, the block or the answer: the heights below the block are skipped
+  with the warning below. If no block comes in this time, or the service finishes the stream without one,
+  the range fails, and the error tells both what the stream has lost and what has confirmed that:
+
+  ```text
+  error: failed to fetch the blocks 100-200 of the stream `my_stream`: the stream `my_stream` doesn't have
+  the blocks 120-200 anymore: its earliest block is 250 now, and no block has been received in 30s since then,
+  the time of `--check-interval`; the output is incomplete: `blocks.json` has the first 20 block(s) of the range
+  ```
+
+  A block which is on its way for longer than that is missed: the range has failed by then. If the connection is
+  that slow, raise `--check-interval`.
 - **A check has `--check-interval` to be answered in full.** After that the request is dropped and made again.
   A check which fails or isn't answered tells nothing about the stream, so it isn't a failure of the range.
 - **A slow block isn't a failure.** If nothing tells that the stream has lost the range, the block is on its way,
@@ -853,8 +868,8 @@ and an error of it ends the range at once.
   heights of the range skips them as well.
   Fetch such a range again, or its part, if the blocks matter: a range which starts below the earliest block is
   rejected, so it's clear what is gone.
-- **`--block-timeout`** limits the whole wait for one block, the checks included, whatever the stream has:
-  the range fails if the next block isn't received in that time.
+- **`--block-timeout`** limits the whole wait for one block, the checks and the wait for a block which may be on
+  its way included, whatever the stream has: the range fails if the next block isn't received in that time.
 
 Both times are at most a year.
 

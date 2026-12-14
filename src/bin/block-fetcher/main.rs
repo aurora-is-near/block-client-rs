@@ -41,8 +41,9 @@
 //! between the earliest and the latest blocks of the stream, as the service lists them, so
 //! the utility neither waits for the blocks which don't exist yet nor returns a part of a range
 //! silently. The blocks may be removed from the stream while the range is being fetched, so
-//! the range is checked again whenever the service sends nothing for `--check-interval`, see
-//! [`range`].
+//! the range is checked again whenever the service sends nothing for `--check-interval`. A range
+//! whose rest isn't in the stream anymore fails if no block which is already sent comes in
+//! the same time after that, see [`range`].
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -63,7 +64,7 @@ use serde::Serialize;
 use serde::ser::{SerializeSeq as _, Serializer as _};
 use serde_json::value::RawValue;
 
-use crate::range::{NoBlock, RangeBlocks};
+use crate::range::{Confirmed, NoBlock, RangeBlocks, Service};
 
 mod payload;
 mod range;
@@ -115,7 +116,8 @@ struct Args {
     #[arg(long)]
     raw: bool,
     /// How long to wait for the next block of a range before checking that the stream still has
-    /// the rest of the range, in seconds, e.g. `30` or `0.5`. The utility goes on waiting if it has
+    /// the rest of the range, in seconds, e.g. `30` or `0.5`. The utility goes on waiting if it
+    /// has. If it hasn't, a block which is already sent is waited for as long, then the range fails
     #[arg(
         long,
         value_name = "SECONDS",
@@ -356,6 +358,15 @@ enum FetchError {
         stream: String,
         /// Height of the earliest block of the stream.
         earliest: u64,
+    },
+    /// A check has found that the stream has lost the rest of a range, and what has happened
+    /// since then has confirmed that: no block which was sent before has come.
+    #[error("{loss}, and {confirmed}")]
+    Lost {
+        /// What the stream has lost: [`FetchError::EmptyStream`] or [`FetchError::RestLost`].
+        loss: Box<Self>,
+        /// What has confirmed the loss.
+        confirmed: Confirmed,
     },
     /// The blocks of a range aren't received. Nothing is written.
     #[error("failed to fetch the blocks {from}-{to} of the stream {stream}: {reason}")]
@@ -656,7 +667,7 @@ async fn fetch_range(
         .get_block_stream(args.range_request(from, to))
         .await
         .map_err(|error| failed(error.to_string()))?;
-    let mut blocks = RangeBlocks::new(stream, reader, args, from, to);
+    let mut blocks = RangeBlocks::new(Service::new(stream, reader, args), args, from, to);
     let first = match blocks.next().await {
         Ok(first) => first,
         // Nothing is written yet, so it's the failure the check has found.

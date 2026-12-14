@@ -98,19 +98,24 @@ pub const CUT_STREAM_NAME: &str = "cut_stream";
 /// The stream of `STREAM_NAME` where the second message is sent `SLOW_STREAM_DELAY` after
 /// the first one, as a large block is on a slow connection.
 pub const SLOW_STREAM_NAME: &str = "slow_stream";
-/// The stream of `SLOW_STREAM_NAME` which has no message with the height between its two
-/// messages.
-pub const SLOW_SPARSE_STREAM_NAME: &str = "slow_sparse_stream";
-/// The stream of `SLOW_STREAM_NAME` which has only its first message: it's finished
-/// `SLOW_STREAM_DELAY` after the message.
-pub const SLOW_END_STREAM_NAME: &str = "slow_end_stream";
-/// The stream of `SLOW_SPARSE_STREAM_NAME` whose second message isn't sent in its time: it's sent
-/// when the service is asked for its streams again, before that request is answered. So
-/// the message comes while the request is being made, whatever the delays are.
+/// The stream of `STREAM_NAME` which has no message with the height between its two messages,
+/// and whose second message isn't sent in its time: it's sent when the service is asked for its
+/// streams again, before that request is answered. So the message is on its way while
+/// the request is being made, whatever the delays are.
+///
+/// The client may still get the answer first: the message and the answer are sent in different
+/// HTTP/2 streams, which are delivered in any order. The mock can't tell what the client has
+/// read, so the tests with the streams of this kind must not depend on that order.
 pub const HELD_SPARSE_STREAM_NAME: &str = "held_sparse_stream";
-/// The stream of `SLOW_END_STREAM_NAME` which is finished in the same way: when the service is
-/// asked for its streams again, before that request is answered.
+/// The stream of `HELD_SPARSE_STREAM_NAME` which has only its first message, and which is
+/// finished in the same way: when the service is asked for its streams again, before that
+/// request is answered.
 pub const HELD_END_STREAM_NAME: &str = "held_end_stream";
+/// The stream of `HELD_SPARSE_STREAM_NAME` whose second message is sent
+/// `ANSWERED_STREAM_DELAY` after that request is answered, as a block which was sent before
+/// the service has been asked, but comes later than the answer.
+pub const ANSWERED_SPARSE_STREAM_NAME: &str = "answered_sparse_stream";
+pub const ANSWERED_STREAM_DELAY: Duration = Duration::from_millis(50);
 /// The stream of `STREAM_NAME` which has no message with the start target of a request: it sends
 /// the two messages above the target, `AFTER_GAP_STREAM_DELAY` after each other, and is finished
 /// after the same time.
@@ -200,6 +205,9 @@ enum Wait {
     Time(Duration),
     /// When the streams of the service are listed again, before that request is answered.
     LaterList,
+    /// `ANSWERED_STREAM_DELAY` after the streams of the service are listed again: the request
+    /// isn't held, so it's answered before.
+    AfterLaterList,
 }
 
 #[derive(Default, Clone)]
@@ -410,7 +418,8 @@ impl BlocksProvider for MockProvider {
 
             if !first_list {
                 // The responses which wait for this request are sent before anything else is
-                // done with it: the client gets them before the answer.
+                // done with it, so they are sent before the answer. The client may get them
+                // after it.
                 self.held.release().await;
 
                 let (later, unavailable, delayed) = {
@@ -628,6 +637,16 @@ async fn send_timed(
                 Some(sent) => Some(sent),
                 None => return,
             },
+            Wait::AfterLaterList => {
+                let Some(sent) = held.listed().await else {
+                    return;
+                };
+
+                // The request is answered while the response waits for its time.
+                let _ = sent.send(());
+                tokio::time::sleep(ANSWERED_STREAM_DELAY).await;
+                None
+            }
         };
 
         if responses.send(response).await.is_err() {
@@ -636,7 +655,7 @@ async fn send_timed(
 
         if let Some(sent) = sent {
             // There is room in the channel again when the stream has taken the response to
-            // send it to the client.
+            // send it to the client. The client hasn't got it yet.
             if responses.reserve().await.is_err() {
                 return;
             }
@@ -660,18 +679,17 @@ fn timed_responses(stream_name: &str, start: u64) -> Vec<(Wait, BlocksResult)> {
             (slow, Ok(after(1))),
             (at_once, Ok(done())),
         ],
-        SLOW_SPARSE_STREAM_NAME => vec![
-            (at_once, Ok(after(0))),
-            (slow, Ok(after(2))),
-            (at_once, Ok(done())),
-        ],
-        SLOW_END_STREAM_NAME => vec![(at_once, Ok(after(0))), (slow, Ok(done()))],
         HELD_SPARSE_STREAM_NAME => vec![
             (at_once, Ok(after(0))),
             (Wait::LaterList, Ok(after(2))),
             (at_once, Ok(done())),
         ],
         HELD_END_STREAM_NAME => vec![(at_once, Ok(after(0))), (Wait::LaterList, Ok(done()))],
+        ANSWERED_SPARSE_STREAM_NAME => vec![
+            (at_once, Ok(after(0))),
+            (Wait::AfterLaterList, Ok(after(2))),
+            (at_once, Ok(done())),
+        ],
         AFTER_GAP_STREAM_NAME => vec![
             (at_once, Ok(after(1))),
             (after_gap, Ok(after(2))),
@@ -732,10 +750,9 @@ fn streams(first_list: bool) -> Vec<BlockStreamInfo> {
         stream(STALLED_STREAM_NAME, STREAM_ORIGIN, all),
         stream(CUT_STREAM_NAME, STREAM_ORIGIN, all.filter(|_| first_list)),
         stream(SLOW_STREAM_NAME, STREAM_ORIGIN, all),
-        stream(SLOW_SPARSE_STREAM_NAME, STREAM_ORIGIN, all),
-        stream(SLOW_END_STREAM_NAME, STREAM_ORIGIN, all),
         stream(HELD_SPARSE_STREAM_NAME, STREAM_ORIGIN, all),
         stream(HELD_END_STREAM_NAME, STREAM_ORIGIN, all),
+        stream(ANSWERED_SPARSE_STREAM_NAME, STREAM_ORIGIN, all),
         stream(AFTER_GAP_STREAM_NAME, STREAM_ORIGIN, all),
         stream(BROKEN_AFTER_GAP_STREAM_NAME, STREAM_ORIGIN, all),
     ]

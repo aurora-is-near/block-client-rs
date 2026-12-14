@@ -17,9 +17,10 @@ The project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html)
     the utility doesn't wait for the blocks which don't exist yet and doesn't save a range without its start.
     The blocks of a stream may be removed while a range is being fetched. While the service sends nothing,
     the stream is checked every `--check-interval`, 30 seconds by default: the range fails if the stream has no
-    height of its rest anymore, a block which is only slow is waited for, and a warning tells that the output
-    may lack the blocks below the earliest one. The stream of blocks is read while the stream is checked, and
-    a check which isn't answered in time is made again. `--block-timeout` limits the whole wait for one block.
+    height of its rest anymore and no block which is already sent comes in the same time after that, a block
+    which is only slow is waited for, and a warning tells that the output may lack the blocks below the earliest
+    one. The stream of blocks is read while the stream is checked, and a check which isn't answered in time is
+    made again. `--block-timeout` limits the whole wait for one block.
   - The token is taken from the `BLOCK_FETCHER_TOKEN` environment variable.
   - The dependencies of the binary are optional, so the library doesn't get them, and the library still knows
     nothing about the content of the payloads.

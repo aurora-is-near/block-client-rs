@@ -14,14 +14,14 @@ use base64::engine::general_purpose::STANDARD;
 use block_client_rs::proto::block_message::{Id, Kind};
 use block_client_rs::proto::receive_blocks_request::{StartPolicy, StopPolicy};
 use common::{
-    AFTER_GAP_STREAM_NAME, BROKEN_AFTER_GAP_STREAM_NAME, BROKEN_STREAM_NAME, CUT_STREAM_NAME,
-    EMPTY_STREAM_NAME, EXPIRED_HEIGHT, EXPIRED_STREAM_NAME, FAILING_STREAM_NAME,
-    FUTURE_STREAM_NAME, HELD_END_STREAM_NAME, HELD_SPARSE_STREAM_NAME, MISSING_MESSAGE_HEIGHT,
-    MIXED_STREAM_NAME, NEAR_STREAM_NAME, OTHER_STREAM_ORIGIN, SHRUNK_STREAM_NAME,
-    SILENT_STREAM_NAME, SLOW_END_STREAM_NAME, SLOW_SPARSE_STREAM_NAME, SLOW_STREAM_DELAY,
-    SLOW_STREAM_NAME, SPARSE_ABSENT_HEIGHT, SPARSE_EARLIEST_HEIGHT, SPARSE_LATEST_HEIGHT,
-    SPARSE_STREAM_NAME, STALLED_STREAM_NAME, STREAM_NAME, STREAM_ORIGIN, TIMEOUT, TOKEN,
-    TWIN_STREAM_NAME, UNFINISHED_STREAM_NAME, block_json, near_block_json, payload, spawn_service,
+    AFTER_GAP_STREAM_NAME, ANSWERED_SPARSE_STREAM_NAME, BROKEN_AFTER_GAP_STREAM_NAME,
+    BROKEN_STREAM_NAME, CUT_STREAM_NAME, EMPTY_STREAM_NAME, EXPIRED_HEIGHT, EXPIRED_STREAM_NAME,
+    FAILING_STREAM_NAME, FUTURE_STREAM_NAME, HELD_END_STREAM_NAME, HELD_SPARSE_STREAM_NAME,
+    MISSING_MESSAGE_HEIGHT, MIXED_STREAM_NAME, NEAR_STREAM_NAME, OTHER_STREAM_ORIGIN,
+    SHRUNK_STREAM_NAME, SILENT_STREAM_NAME, SLOW_STREAM_DELAY, SLOW_STREAM_NAME,
+    SPARSE_ABSENT_HEIGHT, SPARSE_EARLIEST_HEIGHT, SPARSE_LATEST_HEIGHT, SPARSE_STREAM_NAME,
+    STALLED_STREAM_NAME, STREAM_NAME, STREAM_ORIGIN, TIMEOUT, TOKEN, TWIN_STREAM_NAME,
+    UNFINISHED_STREAM_NAME, block_json, near_block_json, payload, spawn_service,
 };
 use serde_json::{Value, json};
 
@@ -35,9 +35,14 @@ const BLOCK_TIMEOUT: &str = "200ms";
 /// which are late: much longer than a test lasts.
 const LATE_LIST: Duration = Duration::from_secs(4);
 /// The interval of the checks in the tests where the service sends the next event of a stream
-/// when a check is started and answers the check after that. It's also the time the check has
-/// to be answered in, so it's longer than `CHECK_INTERVAL`: these tests need the answer.
+/// when a check is started. It's also the time the check has to be answered in, and the time
+/// a block is waited for after the check has found that the stream has lost the rest of
+/// the range. These tests need both, so it's longer than `CHECK_INTERVAL`.
 const HELD_INTERVAL: Duration = Duration::from_millis(400);
+/// How the failure of a range goes on after what the stream has lost, if no block has come for
+/// the interval of `with_check_interval` after a check has found that.
+const SILENCE: &str =
+    ", and no block has been received in 100ms since then, the time of `--check-interval`";
 /// How often a run of the utility is asked if it's over.
 const EXIT_POLL: Duration = Duration::from_millis(5);
 /// The interval of `with_check_interval`.
@@ -763,7 +768,8 @@ async fn range_which_starts_from_its_first_height_is_complete() {
 
 /// The only block of the range is removed from the stream after the range has been checked.
 /// The service keeps the stream of the range open and sends nothing: it waits for a block above
-/// the range. The utility doesn't wait with it.
+/// the range. The utility doesn't wait with it: a check finds that the stream has no blocks,
+/// and no block comes in the interval of the checks after that.
 #[tokio::test]
 async fn range_which_has_lost_its_blocks_is_a_failure_and_the_output_is_kept() {
     let mut service = spawn_service();
@@ -776,9 +782,17 @@ async fn range_which_has_lost_its_blocks_is_a_failure_and_the_output_is_kept() {
 
     std::fs::write(&path, PREVIOUS_CONTENT).unwrap();
 
+    let started = Instant::now();
+
     fetch(&arguments).await.assert_failure(&format!(
-        "the service reports no blocks in the stream `{EXPIRED_STREAM_NAME}`"
+        "the service reports no blocks in the stream `{EXPIRED_STREAM_NAME}`{SILENCE}"
     ));
+    // The check is made after the interval, and a block is waited for as long after it.
+    assert!(
+        started.elapsed() >= 2 * CHECK_INTERVAL,
+        "{:?}",
+        started.elapsed()
+    );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), PREVIOUS_CONTENT);
     // The stream has been opened: the range has passed the check before it.
     assert!(service.requested.try_recv().is_ok());
@@ -796,8 +810,8 @@ async fn range_which_has_lost_its_rest_is_a_failure_with_an_incomplete_output() 
 
     fetch(&arguments).await.assert_failure(&format!(
         "failed to fetch the blocks 1-5 of the stream `{CUT_STREAM_NAME}`: the service reports \
-         no blocks in the stream `{CUT_STREAM_NAME}`; the output is incomplete: `{}` has the first \
-         1 block(s) of the range",
+         no blocks in the stream `{CUT_STREAM_NAME}`{SILENCE}; the output is incomplete: `{}` has \
+         the first 1 block(s) of the range",
         path.display()
     ));
     assert!(serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).is_err());
@@ -865,18 +879,24 @@ async fn check_which_fails_or_is_not_answered_does_not_stop_a_slow_block() {
 /// The range has no block with its second height. When its first block is received, the block is
 /// removed from the stream, so the earliest block of the stream is the third one, above
 /// the height which is waited for. That isn't a lost block: the range is fetched to its end.
+///
+/// The third block is sent after the check is answered. If it comes before the answer,
+/// the range is fetched in the same way, see the next test.
 #[tokio::test]
 async fn height_without_a_block_is_not_a_lost_block_when_the_earliest_block_moves() {
     let service = spawn_service();
-    let path = output_path("slow_sparse.json");
-    let arguments = with_check_interval(with_output(
-        arguments(service.addr, SLOW_SPARSE_STREAM_NAME, "1-3"),
-        &path,
-    ));
+    let path = output_path("answered_sparse.json");
+    let arguments = with_interval(
+        with_output(
+            arguments(service.addr, ANSWERED_SPARSE_STREAM_NAME, "1-3"),
+            &path,
+        ),
+        HELD_INTERVAL,
+    );
 
     service
         .later_lists
-        .set_heights(SLOW_SPARSE_STREAM_NAME, 3, 4);
+        .set_heights(ANSWERED_SPARSE_STREAM_NAME, 3, 4);
 
     let finished = fetch(&arguments).await;
 
@@ -892,34 +912,39 @@ async fn height_without_a_block_is_not_a_lost_block_when_the_earliest_block_move
             "{}2 block(s) written to `{}`\n",
             may_lack(
                 "the block with the height 2",
-                &earliest_is(SLOW_SPARSE_STREAM_NAME, 3)
+                &earliest_is(ANSWERED_SPARSE_STREAM_NAME, 3)
             ),
             path.display()
         )
     );
 }
 
-/// The same, but the block above the height without a block comes while the check is being
-/// made: the service sends it when it gets the request of the check, and answers the request
-/// after that. What the check finds isn't lost: it's about the height which is already skipped.
+/// The same, but the block above the height without a block is on its way while the check is
+/// being made: the service sends it when it gets the request of the check and answers
+/// the request after that, or sends it after the answer. The block and the answer come in any
+/// order, and the range is fetched in the same way in both, see the tests of `RangeBlocks` for
+/// each of them.
+///
+/// With the earliest block above the range, the stream has lost the rest of the range by
+/// the answer. If the answer comes first, the block which is on its way is waited for, so
+/// the range doesn't fail. The received block isn't the one the output may lack.
 #[tokio::test]
 async fn answer_of_a_check_is_used_for_the_heights_skipped_while_it_was_made() {
-    // The earliest block of the stream when the check is answered: the block which is received
-    // meanwhile, and the one above it. The received block isn't the one the output may lack.
-    for earliest in [3, 4] {
+    // The stream, and its earliest block when the check is answered: the block which is on its
+    // way, and the one above it.
+    for (stream_name, earliest) in [
+        (HELD_SPARSE_STREAM_NAME, 3),
+        (HELD_SPARSE_STREAM_NAME, 4),
+        (ANSWERED_SPARSE_STREAM_NAME, 4),
+    ] {
         let service = spawn_service();
         let path = output_path("late_answer.json");
         let arguments = with_interval(
-            with_output(
-                arguments(service.addr, HELD_SPARSE_STREAM_NAME, "1-3"),
-                &path,
-            ),
+            with_output(arguments(service.addr, stream_name, "1-3"), &path),
             HELD_INTERVAL,
         );
 
-        service
-            .later_lists
-            .set_heights(HELD_SPARSE_STREAM_NAME, earliest, 5);
+        service.later_lists.set_heights(stream_name, earliest, 5);
 
         let finished = fetch(&arguments).await;
 
@@ -934,7 +959,7 @@ async fn answer_of_a_check_is_used_for_the_heights_skipped_while_it_was_made() {
                 "{}2 block(s) written to `{}`\n",
                 may_lack(
                     "the block with the height 2",
-                    &earliest_is(HELD_SPARSE_STREAM_NAME, earliest)
+                    &earliest_is(stream_name, earliest)
                 ),
                 path.display()
             )
@@ -943,15 +968,18 @@ async fn answer_of_a_check_is_used_for_the_heights_skipped_while_it_was_made() {
 }
 
 /// The service finishes the stream without the last heights of the range while a check is being
-/// made. These heights are skipped as the ones below a received block are: the user is warned
-/// about them whether the check is answered or not.
+/// made, and the check isn't answered. These heights are skipped as the ones below a received
+/// block are, and the user is warned about them. The service finishes the stream when it gets
+/// the request of the check, so the stream is over before the time of the check is.
+///
+/// What a check which is answered changes depends on what comes first, the answer or the end of
+/// the stream: see the tests of `RangeBlocks`, which have both orders.
 #[tokio::test]
 async fn heights_a_stream_is_finished_without_during_a_check_are_warned_about() {
-    // The check isn't answered in its time.
     let service = spawn_service();
-    let path = output_path("slow_end.json");
+    let path = output_path("held_end.json");
     let late = with_check_interval(with_output(
-        arguments(service.addr, SLOW_END_STREAM_NAME, "1-3"),
+        arguments(service.addr, HELD_END_STREAM_NAME, "1-3"),
         &path,
     ));
 
@@ -969,45 +997,21 @@ async fn heights_a_stream_is_finished_without_during_a_check_are_warned_about() 
         finished.stderr,
         may_lack(
             "the blocks with the heights 2-3",
-            &not_answered(SLOW_END_STREAM_NAME)
-        ) + &written
-    );
-
-    // The check is answered when the stream is already finished: the blocks are above the range.
-    // The service finishes the stream when it gets the request of the check, and answers
-    // the request after that.
-    let service = spawn_service();
-    let answered = with_interval(
-        with_output(arguments(service.addr, HELD_END_STREAM_NAME, "1-3"), &path),
-        HELD_INTERVAL,
-    );
-
-    service.later_lists.set_heights(HELD_END_STREAM_NAME, 4, 5);
-
-    let finished = fetch(&answered).await;
-
-    finished.assert_success();
-    assert_eq!(
-        parse(&std::fs::read_to_string(&path).unwrap()),
-        json!([saved_block(1)])
-    );
-    assert_eq!(
-        finished.stderr,
-        may_lack(
-            "the blocks with the heights 2-3",
-            &earliest_is(HELD_END_STREAM_NAME, 4)
+            &not_answered(HELD_END_STREAM_NAME)
         ) + &written
     );
 }
 
 /// The check which is being made when a height is skipped isn't answered at all: the user is
-/// warned that the height isn't known to be the one without a block.
+/// warned that the height isn't known to be the one without a block. The service sends
+/// the block above the height when it gets the request of the check, so the block comes before
+/// the time of the check is over.
 #[tokio::test]
 async fn heights_skipped_during_a_check_without_an_answer_are_warned_about() {
     let service = spawn_service();
     let path = output_path("no_answer.json");
     let arguments = with_check_interval(with_output(
-        arguments(service.addr, SLOW_SPARSE_STREAM_NAME, "1-3"),
+        arguments(service.addr, HELD_SPARSE_STREAM_NAME, "1-3"),
         &path,
     ));
 
@@ -1026,7 +1030,7 @@ async fn heights_skipped_during_a_check_without_an_answer_are_warned_about() {
             "{}2 block(s) written to `{}`\n",
             may_lack(
                 "the block with the height 2",
-                &not_answered(SLOW_SPARSE_STREAM_NAME)
+                &not_answered(HELD_SPARSE_STREAM_NAME)
             ),
             path.display()
         )
@@ -1051,7 +1055,7 @@ async fn check_which_is_not_answered_in_time_is_made_again() {
     let started = Instant::now();
 
     fetch(&arguments).await.assert_failure(&format!(
-        "the service reports no blocks in the stream `{EXPIRED_STREAM_NAME}`"
+        "the service reports no blocks in the stream `{EXPIRED_STREAM_NAME}`{SILENCE}"
     ));
     assert!(started.elapsed() < LATE_LIST / 2, "{:?}", started.elapsed());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), PREVIOUS_CONTENT);
@@ -1123,7 +1127,8 @@ async fn error_of_the_stream_ends_the_check_of_the_start_of_a_range_at_once() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), PREVIOUS_CONTENT);
 }
 
-/// The stream has blocks, but all of them are above the range now, and the service sends nothing.
+/// The stream has blocks, but all of them are above the range now, and the service sends nothing:
+/// no block comes in the interval of the checks after a check has found that.
 #[tokio::test]
 async fn range_whose_rest_is_below_the_earliest_block_is_a_failure() {
     let service = spawn_service();
@@ -1138,7 +1143,7 @@ async fn range_whose_rest_is_below_the_earliest_block_is_a_failure() {
     fetch(&arguments).await.assert_failure(&format!(
         "failed to fetch the blocks 1-5 of the stream `{STALLED_STREAM_NAME}`: the stream \
          `{STALLED_STREAM_NAME}` doesn't have the blocks 2-5 anymore: its earliest block is 6 \
-         now; the output is incomplete: `{}` has the first 1 block(s) of the range",
+         now{SILENCE}; the output is incomplete: `{}` has the first 1 block(s) of the range",
         path.display()
     ));
     assert!(serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).is_err());

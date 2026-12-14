@@ -60,7 +60,8 @@ block-client-rs = { path = ".", features = ["cli", "server"] }
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+# `test-util` stops the clock in the tests of the waits of `block-fetcher`: they take no time.
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "test-util", "time"] }
 # `tls-native-roots` isn't used by the tests themselves: it makes `tonic` support the root
 # certificates of the system even if the crate is built with `tls-webpki-roots` only, as another
 # dependency of an application may do. The `tls_roots` test checks that the client doesn't need
