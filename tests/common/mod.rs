@@ -720,7 +720,7 @@ fn timed_responses(stream_name: &str, start: u64) -> Vec<(Wait, BlocksResult)> {
 /// The streams the mock lists. The second one has the values which aren't known to the client
 /// and no state. The streams after it are the ones the ranges of blocks are fetched from, see
 /// the constants with their names.
-fn streams(first_list: bool) -> Vec<BlockStreamInfo> {
+pub fn streams(first_list: bool) -> Vec<BlockStreamInfo> {
     let stream = |name: &str, origin: &str, heights: Option<(u64, u64)>| BlockStreamInfo {
         name: name.to_string(),
         origin: origin.to_string(),
