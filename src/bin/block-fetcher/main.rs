@@ -126,8 +126,8 @@ struct Args {
     )]
     check_interval: Duration,
     /// Fail a range if the next block of it isn't received in this time, in seconds, whatever
-    /// the reason is. By default a block is waited for as long as the stream has the rest of
-    /// the range
+    /// the reason is: for the first block it's the time from the request for the range. By
+    /// default a block is waited for as long as the stream has the rest of the range
     #[arg(long, value_name = "SECONDS", value_parser = parse_seconds)]
     block_timeout: Option<Duration>,
 }
@@ -663,11 +663,13 @@ async fn fetch_range(
         stream: args.stream(),
         reason,
     };
-    let stream = reader
-        .get_block_stream(args.range_request(from, to))
+    // The time of `--block-timeout` for the first block is the whole wait for it: the stream is
+    // opened and its first block is received in this time.
+    let first_deadline = range::first_deadline(args);
+    let service = Service::open(reader, args, from, to, first_deadline)
         .await
-        .map_err(|error| failed(error.to_string()))?;
-    let mut blocks = RangeBlocks::new(Service::new(stream, reader, args), args, from, to);
+        .map_err(failed)?;
+    let mut blocks = RangeBlocks::new(service, args, from, to, first_deadline);
     let first = match blocks.next().await {
         Ok(first) => first,
         // Nothing is written yet, so it's the failure the check has found.

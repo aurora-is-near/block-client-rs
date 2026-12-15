@@ -18,10 +18,11 @@ use common::{
     BROKEN_STREAM_NAME, CUT_STREAM_NAME, EMPTY_STREAM_NAME, EXPIRED_HEIGHT, EXPIRED_STREAM_NAME,
     FAILING_STREAM_NAME, FUTURE_STREAM_NAME, HELD_END_STREAM_NAME, HELD_SPARSE_STREAM_NAME,
     MISSING_MESSAGE_HEIGHT, MIXED_STREAM_NAME, NEAR_STREAM_NAME, OTHER_STREAM_ORIGIN,
-    SHRUNK_STREAM_NAME, SILENT_STREAM_NAME, SLOW_STREAM_DELAY, SLOW_STREAM_NAME,
-    SPARSE_ABSENT_HEIGHT, SPARSE_EARLIEST_HEIGHT, SPARSE_LATEST_HEIGHT, SPARSE_STREAM_NAME,
-    STALLED_STREAM_NAME, STREAM_NAME, STREAM_ORIGIN, TIMEOUT, TOKEN, TWIN_STREAM_NAME,
-    UNFINISHED_STREAM_NAME, block_json, near_block_json, payload, spawn_service,
+    SHRUNK_STREAM_NAME, SILENT_STREAM_NAME, SLOW_OPEN_DELAY, SLOW_OPEN_STREAM_NAME,
+    SLOW_STREAM_DELAY, SLOW_STREAM_NAME, SPARSE_ABSENT_HEIGHT, SPARSE_EARLIEST_HEIGHT,
+    SPARSE_LATEST_HEIGHT, SPARSE_STREAM_NAME, STALLED_STREAM_NAME, STREAM_NAME, STREAM_ORIGIN,
+    TIMEOUT, TOKEN, TWIN_STREAM_NAME, UNFINISHED_STREAM_NAME, block_json, near_block_json, payload,
+    spawn_service,
 };
 use serde_json::{Value, json};
 
@@ -247,10 +248,32 @@ fn not_answered(stream_name: &str) -> String {
     )
 }
 
-/// Limits the wait for a block of a range.
-fn with_block_timeout(mut arguments: Vec<String>) -> Vec<String> {
-    arguments.extend(["--block-timeout".to_owned(), "0.2".to_owned()]);
+/// Limits the wait for a block of a range with the time of `BLOCK_TIMEOUT`.
+fn with_block_timeout(arguments: Vec<String>) -> Vec<String> {
+    with_timeout(arguments, "0.2")
+}
+
+/// Limits the wait for a block of a range with the number of seconds.
+fn with_timeout(mut arguments: Vec<String>, seconds: &str) -> Vec<String> {
+    arguments.extend(["--block-timeout".to_owned(), seconds.to_owned()]);
     arguments
+}
+
+/// Checks what a successful run has printed to stderr: the summary, and the warning before it
+/// if the utility has printed one.
+///
+/// The warning is about what has come while a check was being made. The mock can only send
+/// that when it gets the request of the check. If the utility gets it when the time of the check
+/// is already over and the next check isn't started yet, nothing is skipped while a check is
+/// made, so there is nothing to warn about, and the saved blocks are the same. The warning itself
+/// is tested with `RangeBlocks`, where the test decides what comes when.
+#[track_caller]
+fn assert_summary_with_or_without_warning(finished: &Finished, warning: &str, summary: &str) {
+    finished.assert_success();
+    assert!(
+        finished.stderr == summary || finished.stderr == format!("{warning}{summary}"),
+        "{finished:?}"
+    );
 }
 
 fn with_output(mut arguments: Vec<String>, path: &std::path::Path) -> Vec<String> {
@@ -967,15 +990,14 @@ async fn answer_of_a_check_is_used_for_the_heights_skipped_while_it_was_made() {
     }
 }
 
-/// The service finishes the stream without the last heights of the range while a check is being
-/// made, and the check isn't answered. These heights are skipped as the ones below a received
-/// block are, and the user is warned about them. The service finishes the stream when it gets
-/// the request of the check, so the stream is over before the time of the check is.
+/// The service finishes the stream without the last heights of the range when it gets
+/// the request of a check, and the check isn't answered. These heights are skipped as the ones
+/// below a received block are: the range is saved without them.
 ///
-/// What a check which is answered changes depends on what comes first, the answer or the end of
-/// the stream: see the tests of `RangeBlocks`, which have both orders.
+/// The warning about them, and what a check which is answered changes, are tested with
+/// `RangeBlocks`: they depend on what the utility gets first.
 #[tokio::test]
-async fn heights_a_stream_is_finished_without_during_a_check_are_warned_about() {
+async fn range_is_saved_without_the_heights_its_stream_is_finished_without_during_a_check() {
     let service = spawn_service();
     let path = output_path("held_end.json");
     let late = with_check_interval(with_output(
@@ -986,28 +1008,27 @@ async fn heights_a_stream_is_finished_without_during_a_check_are_warned_about() 
     service.later_lists.delay(LATE_LIST);
 
     let finished = fetch(&late).await;
-    let written = format!("1 block(s) written to `{}`\n", path.display());
 
-    finished.assert_success();
+    assert_summary_with_or_without_warning(
+        &finished,
+        &may_lack(
+            "the blocks with the heights 2-3",
+            &not_answered(HELD_END_STREAM_NAME),
+        ),
+        &format!("1 block(s) written to `{}`\n", path.display()),
+    );
     assert_eq!(
         parse(&std::fs::read_to_string(&path).unwrap()),
         json!([saved_block(1)])
     );
-    assert_eq!(
-        finished.stderr,
-        may_lack(
-            "the blocks with the heights 2-3",
-            &not_answered(HELD_END_STREAM_NAME)
-        ) + &written
-    );
 }
 
-/// The check which is being made when a height is skipped isn't answered at all: the user is
-/// warned that the height isn't known to be the one without a block. The service sends
-/// the block above the height when it gets the request of the check, so the block comes before
-/// the time of the check is over.
+/// The service sends the block above a height without a block when it gets the request of
+/// a check, and the check isn't answered at all. The height is skipped: the range is saved
+/// without it. The warning that the height isn't known to be the one without a block is tested
+/// with `RangeBlocks`.
 #[tokio::test]
-async fn heights_skipped_during_a_check_without_an_answer_are_warned_about() {
+async fn range_is_saved_without_the_height_skipped_during_a_check_without_an_answer() {
     let service = spawn_service();
     let path = output_path("no_answer.json");
     let arguments = with_check_interval(with_output(
@@ -1019,21 +1040,17 @@ async fn heights_skipped_during_a_check_without_an_answer_are_warned_about() {
 
     let finished = fetch(&arguments).await;
 
-    finished.assert_success();
+    assert_summary_with_or_without_warning(
+        &finished,
+        &may_lack(
+            "the block with the height 2",
+            &not_answered(HELD_SPARSE_STREAM_NAME),
+        ),
+        &format!("2 block(s) written to `{}`\n", path.display()),
+    );
     assert_eq!(
         parse(&std::fs::read_to_string(&path).unwrap()),
         json!([saved_block(1), saved_block(3)])
-    );
-    assert_eq!(
-        finished.stderr,
-        format!(
-            "{}2 block(s) written to `{}`\n",
-            may_lack(
-                "the block with the height 2",
-                &not_answered(HELD_SPARSE_STREAM_NAME)
-            ),
-            path.display()
-        )
     );
 }
 
@@ -1205,6 +1222,54 @@ async fn check_of_the_start_of_a_range_is_repeated_until_it_succeeds() {
     assert!(finished.stderr.starts_with(WARNING), "{finished:?}");
     assert!(finished.stderr.ends_with(&failure), "{finished:?}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), PREVIOUS_CONTENT);
+}
+
+/// The time of `--block-timeout` is the whole wait for a block. For the first block of a range
+/// it's counted from the request for the range, so it includes the time the service opens
+/// the stream in: the utility doesn't wait for the stream longer than that, and it doesn't give
+/// the block all the time once more when the stream is opened.
+#[tokio::test]
+async fn block_timeout_covers_the_opening_of_the_stream() {
+    let mut service = spawn_service();
+    let path = output_path("slow_open.json");
+    let arguments = with_output(arguments(service.addr, SLOW_OPEN_STREAM_NAME, "1-2"), &path);
+    let failure = |time: &str| {
+        format!(
+            "failed to fetch the blocks 1-2 of the stream `{SLOW_OPEN_STREAM_NAME}`: the next \
+             block isn't received in {time}, the time of `--block-timeout`"
+        )
+    };
+
+    std::fs::write(&path, PREVIOUS_CONTENT).unwrap();
+
+    // The time is over before the stream is opened. The utility doesn't wait for it: the mock
+    // tells about a request only when it has opened the stream for it.
+    assert!(Duration::from_millis(100) < SLOW_OPEN_DELAY);
+    fetch(&with_timeout(arguments.clone(), "0.1"))
+        .await
+        .assert_failure(&failure("100ms"));
+    assert!(service.requested.try_recv().is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), PREVIOUS_CONTENT);
+
+    // The time is over after the stream is opened, before its first block comes. The block
+    // comes in less than this time after the opening.
+    let time = Duration::from_millis(750);
+
+    assert!(SLOW_OPEN_DELAY < time && time < 2 * SLOW_OPEN_DELAY);
+    fetch(&with_timeout(arguments.clone(), "0.75"))
+        .await
+        .assert_failure(&failure("750ms"));
+    assert!(service.requested.try_recv().is_ok());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), PREVIOUS_CONTENT);
+
+    // The range is fetched if the time is enough for both.
+    let finished = fetch(&with_timeout(arguments, "3")).await;
+
+    finished.assert_success();
+    assert_eq!(
+        parse(&std::fs::read_to_string(&path).unwrap()),
+        json!([saved_block(1), saved_block(2)])
+    );
 }
 
 /// The time of `--block-timeout` is the whole wait for a block: a check of the range which isn't

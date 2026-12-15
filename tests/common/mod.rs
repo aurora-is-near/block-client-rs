@@ -116,6 +116,10 @@ pub const HELD_END_STREAM_NAME: &str = "held_end_stream";
 /// the service has been asked, but comes later than the answer.
 pub const ANSWERED_SPARSE_STREAM_NAME: &str = "answered_sparse_stream";
 pub const ANSWERED_STREAM_DELAY: Duration = Duration::from_millis(50);
+/// The stream of `STREAM_NAME` which the service opens in `SLOW_OPEN_DELAY`, and whose first
+/// message is sent as long after that.
+pub const SLOW_OPEN_STREAM_NAME: &str = "slow_open_stream";
+pub const SLOW_OPEN_DELAY: Duration = Duration::from_millis(500);
 /// The stream of `STREAM_NAME` which has no message with the start target of a request: it sends
 /// the two messages above the target, `AFTER_GAP_STREAM_DELAY` after each other, and is finished
 /// after the same time.
@@ -529,6 +533,11 @@ impl BlocksProvider for MockProvider {
 
         let timed = timed_responses(&request.stream_name, start.height);
 
+        if authorized && request.stream_name == SLOW_OPEN_STREAM_NAME {
+            // A client which doesn't wait that long cancels the request: the test doesn't get it.
+            tokio::time::sleep(SLOW_OPEN_DELAY).await;
+        }
+
         if authorized && !timed.is_empty() {
             let (responses, stream) = mpsc::channel(1);
 
@@ -685,6 +694,11 @@ fn timed_responses(stream_name: &str, start: u64) -> Vec<(Wait, BlocksResult)> {
             (at_once, Ok(done())),
         ],
         HELD_END_STREAM_NAME => vec![(at_once, Ok(after(0))), (Wait::LaterList, Ok(done()))],
+        SLOW_OPEN_STREAM_NAME => vec![
+            (Wait::Time(SLOW_OPEN_DELAY), Ok(after(0))),
+            (at_once, Ok(after(1))),
+            (at_once, Ok(done())),
+        ],
         ANSWERED_SPARSE_STREAM_NAME => vec![
             (at_once, Ok(after(0))),
             (Wait::AfterLaterList, Ok(after(2))),
@@ -753,6 +767,7 @@ fn streams(first_list: bool) -> Vec<BlockStreamInfo> {
         stream(HELD_SPARSE_STREAM_NAME, STREAM_ORIGIN, all),
         stream(HELD_END_STREAM_NAME, STREAM_ORIGIN, all),
         stream(ANSWERED_SPARSE_STREAM_NAME, STREAM_ORIGIN, all),
+        stream(SLOW_OPEN_STREAM_NAME, STREAM_ORIGIN, all),
         stream(AFTER_GAP_STREAM_NAME, STREAM_ORIGIN, all),
         stream(BROKEN_AFTER_GAP_STREAM_NAME, STREAM_ORIGIN, all),
     ]

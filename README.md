@@ -870,6 +870,10 @@ and an error of it ends the range at once.
   rejected, so it's clear what is gone.
 - **`--block-timeout`** limits the whole wait for one block, the checks and the wait for a block which may be on
   its way included, whatever the stream has: the range fails if the next block isn't received in that time.
+  For the first block the time is counted from the request for the range, so it includes the time the service
+  opens the stream in; nothing is written if it's over. Without the option that request has the 10 seconds of
+  the other requests to be answered. The time doesn't limit the end of a range: when the service has finished
+  the stream, all the blocks are received, and a range isn't failed for a check which isn't answered yet.
 
 Both times are at most a year.
 
