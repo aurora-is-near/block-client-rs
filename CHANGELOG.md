@@ -3,6 +3,29 @@
 All notable changes to this project will be documented in this file.
 The project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- The `block-fetcher` binary, built with the new `cli` feature: it fetches a block by its height or the blocks of
+  an inclusive range of heights and saves them as JSON to a file or to stdout.
+  - The payloads are decoded: the saved JSON has the blocks themselves. The formats the service has are decoded,
+    `PAYLOAD_NEAR_BLOCK_V2` (the JSON of a block from its LZ4 frame) and `PAYLOAD_AURORA_BLOCK_V2` (a block
+    converted from CBOR). A payload which can't be decoded is an error, and `--raw` saves the payloads as they
+    are received, in Base64.
+  - A range is checked against the earliest and the latest blocks of its stream before it's fetched, so
+    the utility doesn't wait for the blocks which don't exist yet and doesn't save a range without its start.
+    The blocks of a stream may be removed while a range is being fetched. While the service sends nothing,
+    the stream is checked every `--check-interval`, 30 seconds by default: the range fails if the stream has no
+    height of its rest anymore and no block which is already sent comes in the same time after that, a block
+    which is only slow is waited for, and a warning tells that the output may lack the blocks below the earliest
+    one. The stream of blocks is read while the stream is checked, and a check which isn't answered in time is
+    made again. `--block-timeout` limits the whole wait for one block, for the first one from the request for
+    the range.
+  - The token is taken from the `BLOCK_FETCHER_TOKEN` environment variable.
+  - The dependencies of the binary are optional, so the library doesn't get them, and the library still knows
+    nothing about the content of the payloads.
+
 ## 0.2.0 - 2026-12-09
 
 The API of the crate is redesigned, so this release is not compatible with `0.1.x`.

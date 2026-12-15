@@ -23,9 +23,14 @@ use block_client_rs::{
     StartPolicy, StopPolicy, StreamDeliverySettings, StreamFilter,
 };
 use common::{
-    BROKEN_STREAM_NAME, DONE_DESCRIPTION, FUTURE_STREAM_NAME, MISSING_MESSAGE_HEIGHT,
-    NO_ID_STREAM_NAME, REQUEST_ID, STREAM_NAME, STREAM_ORIGIN, TOKEN, UNFINISHED_STREAM_NAME,
-    ZSTD_DICT, ZSTD_DICT_HASH, config, in_time, payload, spawn_service,
+    AFTER_GAP_STREAM_NAME, ANSWERED_SPARSE_STREAM_NAME, BROKEN_AFTER_GAP_STREAM_NAME,
+    BROKEN_STREAM_NAME, CUT_STREAM_NAME, DONE_DESCRIPTION, EMPTY_STREAM_NAME, EXPIRED_STREAM_NAME,
+    FAILING_STREAM_NAME, FUTURE_STREAM_NAME, HELD_END_STREAM_NAME, HELD_SPARSE_STREAM_NAME,
+    MISSING_MESSAGE_HEIGHT, MIXED_STREAM_NAME, NEAR_STREAM_NAME, NO_ID_STREAM_NAME,
+    OTHER_STREAM_ORIGIN, REQUEST_ID, SHRUNK_STREAM_NAME, SILENT_STREAM_NAME, SLOW_OPEN_STREAM_NAME,
+    SLOW_STREAM_NAME, SPARSE_STREAM_NAME, STALLED_STREAM_NAME, STREAM_NAME, STREAM_ORIGIN, TOKEN,
+    TWIN_STREAM_NAME, UNFINISHED_STREAM_NAME, ZSTD_DICT, ZSTD_DICT_HASH, config, in_time, payload,
+    spawn_service,
 };
 use tokio_stream::StreamExt as _;
 
@@ -522,8 +527,12 @@ async fn lists_the_streams_of_the_service() {
     let service = spawn_service();
     let reader = BlockReader::new(&config(service.addr, TOKEN)).unwrap();
 
+    let streams = reader.list_block_streams().await.unwrap();
+
+    // The rest of the streams of the mock differ from the first one in their names, origins and
+    // heights only.
     assert_eq!(
-        reader.list_block_streams().await.unwrap(),
+        streams[..2],
         [
             BlockStreamInfo {
                 name: STREAM_NAME.to_string(),
@@ -543,6 +552,41 @@ async fn lists_the_streams_of_the_service() {
                 format: BlockPayloadFormat::from_i32(200),
                 state: BlockStreamState::default(),
             },
+        ]
+    );
+
+    // All the streams are returned, in the order of the service.
+    let listed: Vec<(&str, &str)> = streams
+        .iter()
+        .map(|stream| (stream.name.as_str(), stream.origin.as_str()))
+        .collect();
+
+    assert_eq!(
+        listed,
+        [
+            (STREAM_NAME, STREAM_ORIGIN),
+            (FUTURE_STREAM_NAME, ""),
+            (NEAR_STREAM_NAME, STREAM_ORIGIN),
+            (MIXED_STREAM_NAME, STREAM_ORIGIN),
+            (UNFINISHED_STREAM_NAME, STREAM_ORIGIN),
+            (FAILING_STREAM_NAME, STREAM_ORIGIN),
+            (BROKEN_STREAM_NAME, STREAM_ORIGIN),
+            (SPARSE_STREAM_NAME, STREAM_ORIGIN),
+            (TWIN_STREAM_NAME, STREAM_ORIGIN),
+            (TWIN_STREAM_NAME, OTHER_STREAM_ORIGIN),
+            (EMPTY_STREAM_NAME, STREAM_ORIGIN),
+            (SHRUNK_STREAM_NAME, STREAM_ORIGIN),
+            (EXPIRED_STREAM_NAME, STREAM_ORIGIN),
+            (SILENT_STREAM_NAME, STREAM_ORIGIN),
+            (STALLED_STREAM_NAME, STREAM_ORIGIN),
+            (CUT_STREAM_NAME, STREAM_ORIGIN),
+            (SLOW_STREAM_NAME, STREAM_ORIGIN),
+            (HELD_SPARSE_STREAM_NAME, STREAM_ORIGIN),
+            (HELD_END_STREAM_NAME, STREAM_ORIGIN),
+            (ANSWERED_SPARSE_STREAM_NAME, STREAM_ORIGIN),
+            (SLOW_OPEN_STREAM_NAME, STREAM_ORIGIN),
+            (AFTER_GAP_STREAM_NAME, STREAM_ORIGIN),
+            (BROKEN_AFTER_GAP_STREAM_NAME, STREAM_ORIGIN),
         ]
     );
 
