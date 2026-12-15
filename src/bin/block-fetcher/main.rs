@@ -64,7 +64,7 @@ use serde::Serialize;
 use serde::ser::{SerializeSeq as _, Serializer as _};
 use serde_json::value::RawValue;
 
-use crate::range::{Confirmed, NoBlock, RangeBlocks, Service};
+use crate::range::{Confirmed, NoBlock, RangeBlocks};
 
 mod payload;
 mod range;
@@ -78,8 +78,6 @@ const TOKEN_VARIABLE: &str = "BLOCK_FETCHER_TOKEN";
 const DEFAULT_CHECK_INTERVAL: &str = "30";
 /// The longest time of `--check-interval` and `--block-timeout`: a year.
 const MAX_WAIT: Duration = Duration::from_hours(365 * 24);
-/// Why a range isn't fetched if its stream is closed, but not finished by the service.
-const CLOSED_STREAM: &str = "the stream is closed before the service has finished it";
 
 /// Fetches blocks of a stream of the block service and saves them as JSON
 // `Debug` isn't derived: the arguments have the token.
@@ -451,37 +449,6 @@ impl Listed {
             }
         }
     }
-}
-
-/// Heights of the earliest and the latest blocks of a stream which has blocks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Heights {
-    earliest: u64,
-    latest: u64,
-}
-
-impl Heights {
-    /// Finds the stream of the arguments among the streams the service lists, and its blocks
-    /// a range can be checked against.
-    fn find(streams: &[BlockStreamInfo], args: &Args) -> Result<Self, FetchError> {
-        let stream = || args.stream();
-        let unknown_end = |known, unknown| FetchError::UnknownEnd {
-            stream: stream(),
-            known,
-            unknown,
-        };
-        let listed = Listed::find(streams, args)?;
-
-        match (listed.earliest, listed.latest) {
-            (Some(earliest), Some(latest)) => Ok(Self { earliest, latest }),
-            // A stream without blocks has no earliest and latest ones.
-            (None, None) => Err(FetchError::EmptyStream { stream: stream() }),
-            // The service reads the ends of a stream one by one, so it may report only one of
-            // them. The stream has blocks then, but a range can't be checked against it.
-            (Some(_), None) => Err(unknown_end("earliest", "latest")),
-            (None, Some(_)) => Err(unknown_end("latest", "earliest")),
-        }
-    }
 
     /// Asks the service for its streams and finds the stream of the arguments among them.
     async fn request(reader: &BlockReader, args: &Args) -> Result<Self, FetchError> {
@@ -495,16 +462,32 @@ impl Heights {
 
     /// Checks that both ends of a range are between the earliest and the latest blocks.
     fn check_range(self, from: u64, to: u64, args: &Args) -> Result<(), FetchError> {
+        let unknown_end = |known, unknown| FetchError::UnknownEnd {
+            stream: args.stream(),
+            known,
+            unknown,
+        };
+        // The service reads the ends separately. Only the initial check requires both.
+        let (earliest, latest) = match (self.earliest, self.latest) {
+            (Some(earliest), Some(latest)) => (earliest, latest),
+            (None, None) => {
+                return Err(FetchError::EmptyStream {
+                    stream: args.stream(),
+                });
+            }
+            (Some(_), None) => return Err(unknown_end("earliest", "latest")),
+            (None, Some(_)) => return Err(unknown_end("latest", "earliest")),
+        };
         let outside = [from, to]
             .into_iter()
-            .find(|height| *height < self.earliest || *height > self.latest);
+            .find(|height| *height < earliest || *height > latest);
 
         outside.map_or(Ok(()), |height| {
             Err(FetchError::OutOfStream {
                 height,
                 stream: args.stream(),
-                earliest: self.earliest,
-                latest: self.latest,
+                earliest,
+                latest,
             })
         })
     }
@@ -653,7 +636,7 @@ async fn fetch_range(
     from: u64,
     to: u64,
 ) -> Result<u64, FetchError> {
-    Heights::request(reader, args)
+    Listed::request(reader, args)
         .await?
         .check_range(from, to, args)?;
 
@@ -663,23 +646,15 @@ async fn fetch_range(
         stream: args.stream(),
         reason,
     };
-    // The time of `--block-timeout` for the first block is the whole wait for it: the stream is
-    // opened and its first block is received in this time.
-    let first_deadline = range::first_deadline(args);
-    let service = Service::open(reader, args, from, to, first_deadline)
+    let mut blocks = RangeBlocks::open(reader, args, from, to)
         .await
         .map_err(failed)?;
-    let mut blocks = RangeBlocks::new(service, args, from, to, first_deadline);
     let first = match blocks.next().await {
         Ok(first) => first,
         // Nothing is written yet, so it's the failure the check has found.
         Err(NoBlock::Unavailable(error)) => return Err(error),
         Err(error) => return Err(failed(error.into_reason())),
     };
-
-    if first.is_none() && !blocks.is_finished() {
-        return Err(failed(CLOSED_STREAM.to_owned()));
-    }
 
     // A block which can't be decoded fails the range as an error of the stream does.
     let save = |message: &BlockMessage| {
@@ -721,12 +696,6 @@ async fn fetch_range(
             .map(save)
             .transpose()
             .map_err(|reason| incomplete(reason, written))?;
-    }
-
-    // A stream which is closed without being finished by the service, e.g. because the connection
-    // is lost, hasn't reached the end of the range.
-    if !blocks.is_finished() {
-        return Err(incomplete(CLOSED_STREAM.to_owned(), written));
     }
 
     array.end().map_err(|error| args.output_error(error))?;
@@ -773,7 +742,7 @@ mod tests {
     use std::time::Duration;
 
     use super::payload::tests::near_block_message;
-    use super::{Args, Blocks, Heights, MAX_WAIT, SavedBlock, TOKEN_VARIABLE, parse_seconds};
+    use super::{Args, Blocks, Listed, MAX_WAIT, SavedBlock, TOKEN_VARIABLE, parse_seconds};
 
     /// Arguments for a range of the stream, with the origin if it isn't empty.
     fn args(stream_name: &str, stream_origin: &str) -> Args {
@@ -911,19 +880,22 @@ mod tests {
             listed("twin", "first", Some((30, 40))),
             listed("twin", "second", Some((50, 60))),
         ];
-        let heights = |earliest, latest| Heights { earliest, latest };
+        let heights = |earliest, latest| Listed {
+            earliest: Some(earliest),
+            latest: Some(latest),
+        };
 
         assert_eq!(
-            Heights::find(&streams, &args("stream", "")).unwrap(),
+            Listed::find(&streams, &args("stream", "")).unwrap(),
             heights(10, 20)
         );
         assert_eq!(
-            Heights::find(&streams, &args("stream", "origin")).unwrap(),
+            Listed::find(&streams, &args("stream", "origin")).unwrap(),
             heights(10, 20)
         );
         // The origin tells apart the streams with the same name.
         assert_eq!(
-            Heights::find(&streams, &args("twin", "second")).unwrap(),
+            Listed::find(&streams, &args("twin", "second")).unwrap(),
             heights(50, 60)
         );
     }
@@ -981,13 +953,16 @@ mod tests {
         ];
 
         for ((name, origin), expected) in cases {
-            let error = Heights::find(&streams, &args(name, origin)).unwrap_err();
+            let args = args(name, origin);
+            let error = Listed::find(&streams, &args)
+                .and_then(|listed| listed.check_range(1, 2, &args))
+                .unwrap_err();
 
             assert_eq!(error.to_string(), expected);
         }
 
         assert_eq!(
-            Heights::find(&[], &args("stream", ""))
+            Listed::find(&[], &args("stream", ""))
                 .unwrap_err()
                 .to_string(),
             "the service has no stream `stream`"
@@ -996,9 +971,9 @@ mod tests {
 
     #[test]
     fn range_is_checked_against_the_heights_of_the_stream() {
-        let heights = Heights {
-            earliest: 10,
-            latest: 20,
+        let heights = Listed {
+            earliest: Some(10),
+            latest: Some(20),
         };
         let args = args("stream", "");
 

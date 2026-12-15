@@ -23,14 +23,9 @@ use block_client_rs::{
     StartPolicy, StopPolicy, StreamDeliverySettings, StreamFilter,
 };
 use common::{
-    AFTER_GAP_STREAM_NAME, ANSWERED_SPARSE_STREAM_NAME, BROKEN_AFTER_GAP_STREAM_NAME,
-    BROKEN_STREAM_NAME, CUT_STREAM_NAME, DONE_DESCRIPTION, EMPTY_STREAM_NAME, EXPIRED_STREAM_NAME,
-    FAILING_STREAM_NAME, FUTURE_STREAM_NAME, HELD_END_STREAM_NAME, HELD_SPARSE_STREAM_NAME,
-    MISSING_MESSAGE_HEIGHT, MIXED_STREAM_NAME, NEAR_STREAM_NAME, NO_ID_STREAM_NAME,
-    OTHER_STREAM_ORIGIN, REQUEST_ID, SHRUNK_STREAM_NAME, SILENT_STREAM_NAME, SLOW_OPEN_STREAM_NAME,
-    SLOW_STREAM_NAME, SPARSE_STREAM_NAME, STALLED_STREAM_NAME, STREAM_NAME, STREAM_ORIGIN, TOKEN,
-    TWIN_STREAM_NAME, UNFINISHED_STREAM_NAME, ZSTD_DICT, ZSTD_DICT_HASH, config, in_time, payload,
-    spawn_service,
+    BROKEN_STREAM_NAME, DONE_DESCRIPTION, FUTURE_STREAM_NAME, MISSING_MESSAGE_HEIGHT,
+    NO_ID_STREAM_NAME, REQUEST_ID, STREAM_NAME, STREAM_ORIGIN, TOKEN, UNFINISHED_STREAM_NAME,
+    ZSTD_DICT, ZSTD_DICT_HASH, config, in_time, payload, spawn_service,
 };
 use tokio_stream::StreamExt as _;
 
@@ -556,39 +551,12 @@ async fn lists_the_streams_of_the_service() {
     );
 
     // All the streams are returned, in the order of the service.
-    let listed: Vec<(&str, &str)> = streams
-        .iter()
-        .map(|stream| (stream.name.as_str(), stream.origin.as_str()))
-        .collect();
-
-    assert_eq!(
-        listed,
-        [
-            (STREAM_NAME, STREAM_ORIGIN),
-            (FUTURE_STREAM_NAME, ""),
-            (NEAR_STREAM_NAME, STREAM_ORIGIN),
-            (MIXED_STREAM_NAME, STREAM_ORIGIN),
-            (UNFINISHED_STREAM_NAME, STREAM_ORIGIN),
-            (FAILING_STREAM_NAME, STREAM_ORIGIN),
-            (BROKEN_STREAM_NAME, STREAM_ORIGIN),
-            (SPARSE_STREAM_NAME, STREAM_ORIGIN),
-            (TWIN_STREAM_NAME, STREAM_ORIGIN),
-            (TWIN_STREAM_NAME, OTHER_STREAM_ORIGIN),
-            (EMPTY_STREAM_NAME, STREAM_ORIGIN),
-            (SHRUNK_STREAM_NAME, STREAM_ORIGIN),
-            (EXPIRED_STREAM_NAME, STREAM_ORIGIN),
-            (SILENT_STREAM_NAME, STREAM_ORIGIN),
-            (STALLED_STREAM_NAME, STREAM_ORIGIN),
-            (CUT_STREAM_NAME, STREAM_ORIGIN),
-            (SLOW_STREAM_NAME, STREAM_ORIGIN),
-            (HELD_SPARSE_STREAM_NAME, STREAM_ORIGIN),
-            (HELD_END_STREAM_NAME, STREAM_ORIGIN),
-            (ANSWERED_SPARSE_STREAM_NAME, STREAM_ORIGIN),
-            (SLOW_OPEN_STREAM_NAME, STREAM_ORIGIN),
-            (AFTER_GAP_STREAM_NAME, STREAM_ORIGIN),
-            (BROKEN_AFTER_GAP_STREAM_NAME, STREAM_ORIGIN),
-        ]
-    );
+    let expected = common::streams(true);
+    assert_eq!(streams.len(), expected.len());
+    for (stream, listed) in streams.iter().zip(expected) {
+        assert_eq!(stream.name, listed.name);
+        assert_eq!(stream.origin, listed.origin);
+    }
 
     let denied = BlockReader::new(&config(service.addr, "wrong-token")).unwrap();
     let Err(Error::Service { kind, description }) = denied.list_block_streams().await else {

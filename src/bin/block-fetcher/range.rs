@@ -27,7 +27,7 @@
 //!   received while it's made: the check remembers the heights which have been skipped since it
 //!   was started.
 //! - **`--block-timeout` limits the whole wait for one block**, the checks included. For
-//!   the first block it's counted from before the stream is opened, see [`first_deadline`].
+//!   the first block it's counted from before the stream is opened, see [`RangeBlocks::open`].
 //!   Without it the wait isn't limited while nothing tells that the stream has lost the range.
 //! - **Nothing but the answer of a check is waited for when the service has finished the stream.**
 //!   The answer is needed only for the heights which have been skipped while the check was made,
@@ -93,7 +93,7 @@ pub trait Source<'a> {
     fn is_finished(&self) -> bool;
 
     /// Asks the service for the earliest and the latest blocks of the stream: starts a check.
-    fn check(&self) -> Request<'a>;
+    fn check(&mut self) -> Request<'a>;
 
     /// Tells the user a warning.
     fn warn(&mut self, warning: &str);
@@ -107,40 +107,6 @@ pub struct Service<'a> {
     args: &'a Args,
 }
 
-impl<'a> Service<'a> {
-    /// Opens the stream of the blocks of the range. It has to be opened by `deadline`, see
-    /// [`first_deadline`]. The error is the reason the stream isn't opened for.
-    pub async fn open(
-        reader: &'a BlockReader,
-        args: &'a Args,
-        from: u64,
-        to: u64,
-        deadline: Option<Instant>,
-    ) -> Result<Self, String> {
-        let opening = reader.get_block_stream(args.range_request(from, to));
-        let blocks = match deadline {
-            Some(deadline) => timeout_at(deadline, opening)
-                .await
-                .map_err(|_| late(args.block_timeout))?,
-            None => opening.await,
-        }
-        .map_err(|error| error.to_string())?;
-
-        Ok(Self {
-            blocks,
-            reader,
-            args,
-        })
-    }
-}
-
-/// The moment `--block-timeout` ends the wait for the first block of a range at, if it's given.
-/// It's taken before the stream of the range is opened: the time the service opens the stream in
-/// is a part of the wait for the block.
-pub fn first_deadline(args: &Args) -> Option<Instant> {
-    args.block_timeout.map(after)
-}
-
 impl<'a> Source<'a> for Service<'a> {
     async fn next(&mut self) -> Option<Result<BlockMessage, Error>> {
         self.blocks.next().await
@@ -150,16 +116,13 @@ impl<'a> Source<'a> for Service<'a> {
         self.blocks.done_description().is_some()
     }
 
-    fn check(&self) -> Request<'a> {
+    fn check(&mut self) -> Request<'a> {
         let (reader, args) = (self.reader, self.args);
 
         Box::pin(async move {
-            let streams = reader
-                .list_block_streams()
+            Listed::request(reader, args)
                 .await
-                .map_err(|error| FetchError::Streams(error).to_string())?;
-
-            Listed::find(&streams, args).map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())
         })
     }
 
@@ -171,7 +134,7 @@ impl<'a> Source<'a> for Service<'a> {
 /// Why the next block of a range isn't received.
 #[derive(Debug)]
 pub enum NoBlock {
-    /// The stream of the blocks has returned an error, or the blocks can't be kept anymore.
+    /// The stream failed, closed prematurely, or the blocks can't be kept anymore.
     Failed(String),
     /// The stream of the service doesn't have the blocks which are waited for anymore: this is
     /// what a check has found, and no block has come after that, see [`Suspicion`].
@@ -195,10 +158,8 @@ struct Check<'a> {
     request: Request<'a>,
     /// When the request is dropped if it isn't answered in full.
     deadline: Instant,
-    /// It's the check of the start of the range, not of its rest.
-    start: bool,
-    /// What the check is made for.
-    heights: Heights,
+    /// Only a check of the rest of the range tracks skipped heights. A start check has none.
+    rest: Option<Heights>,
 }
 
 /// A check has found that the stream has lost the rest of the range, see the documentation of
@@ -417,9 +378,8 @@ pub struct RangeBlocks<'a, S> {
     /// The last check has found that the stream has lost the rest of the range, and a block is
     /// waited for to tell if that's so. No check is made meanwhile.
     suspicion: Option<Suspicion>,
-    /// When `--block-timeout` ends the wait for the first block, see [`first_deadline`]. `None`
-    /// when the first block has been waited for: the time of the next ones is counted from
-    /// the moment they are asked for.
+    /// The first block shares its deadline with opening the stream. Later blocks get a fresh
+    /// timeout when requested.
     first_deadline: Option<Instant>,
     /// When the next check is made, unless something happens before.
     pause: Pin<Box<Sleep>>,
@@ -429,17 +389,35 @@ pub struct RangeBlocks<'a, S> {
     warned_to: Option<u64>,
 }
 
-impl<'a, S: Source<'a> + Send> RangeBlocks<'a, S> {
-    /// Creates the reader of the range the source is of. `first_deadline` is the moment
-    /// `--block-timeout` ends the wait for the first block at, if the time is counted from
-    /// before the source is created, see [`first_deadline`].
-    pub fn new(
-        source: S,
+impl<'a> RangeBlocks<'a, Service<'a>> {
+    /// Opens the stream of a validated range. The first block's timeout includes this request.
+    pub async fn open(
+        reader: &'a BlockReader,
         args: &'a Args,
         from: u64,
         to: u64,
-        first_deadline: Option<Instant>,
-    ) -> Self {
+    ) -> Result<Self, String> {
+        let first_deadline = args.block_timeout.map(after);
+        let opening = reader.get_block_stream(args.range_request(from, to));
+        let blocks = match first_deadline {
+            Some(deadline) => timeout_at(deadline, opening)
+                .await
+                .map_err(|_| late(args.block_timeout))?,
+            None => opening.await,
+        }
+        .map_err(|error| error.to_string())?;
+        let source = Service {
+            blocks,
+            reader,
+            args,
+        };
+
+        Ok(Self::new(source, args, from, to, first_deadline))
+    }
+}
+
+impl<'a, S: Source<'a> + Send> RangeBlocks<'a, S> {
+    fn new(source: S, args: &'a Args, from: u64, to: u64, first_deadline: Option<Instant>) -> Self {
         Self {
             source,
             args,
@@ -459,12 +437,7 @@ impl<'a, S: Source<'a> + Send> RangeBlocks<'a, S> {
         }
     }
 
-    /// Tells if the service has finished the stream: it has reached the end of the range.
-    pub fn is_finished(&self) -> bool {
-        self.source.is_finished()
-    }
-
-    /// Waits for the next block of the range. `None` is the end of the stream.
+    /// Waits for the next block. Only a range finished by the service returns `Ok(None)`.
     ///
     /// Every wait of the reading of a range is a branch of the `select!` of this method, so
     /// nothing is waited for instead of the stream of the blocks.
@@ -485,13 +458,8 @@ impl<'a, S: Source<'a> + Send> RangeBlocks<'a, S> {
                 return Ok(Some(message));
             }
 
-            // A stream which is closed without being finished is a failure whatever its start
-            // is. A finished one is over when its start is known and the last check is answered.
-            // The answer is waited for only if it has something to tell: the output may lack
-            // the blocks with the heights which have been skipped while the check was made.
-            if self.ended
-                && (!self.is_finished() || (self.start == Start::Checked && !self.has_to_wait()))
-            {
+            // After Done, only start validation and checks covering skipped heights can matter.
+            if self.ended && self.start == Start::Checked && !self.has_to_wait() {
                 return Ok(None);
             }
 
@@ -523,14 +491,18 @@ impl<'a, S: Source<'a> + Send> RangeBlocks<'a, S> {
             .map_err(|error| NoBlock::Failed(error.to_string()))?;
         let first = self.start == Start::Awaited;
         let suspicion = self.suspicion.take();
+        let rest = self.check.as_mut().and_then(|check| check.rest.as_mut());
         let Some(message) = message else {
+            if !self.source.is_finished() {
+                return Err(NoBlock::Failed(
+                    "the stream is closed before the service has finished it".to_owned(),
+                ));
+            }
             self.ended = true;
 
             // The stream has given nothing since the check has found that it has lost the rest
             // of the range, and it will give nothing: the service has finished it.
-            if let Some(suspicion) = suspicion
-                && self.is_finished()
-            {
+            if let Some(suspicion) = suspicion {
                 return Err(self.lost(suspicion.loss, Confirmed::Finished));
             }
 
@@ -538,17 +510,13 @@ impl<'a, S: Source<'a> + Send> RangeBlocks<'a, S> {
             // as well only if the stream of the service still has the first height.
             if first {
                 self.start = Start::Unchecked;
-
-                if self.is_finished() {
-                    self.check();
-                }
-            } else if let (Some(check), Some(rest_from)) = (&mut self.check, self.rest_from)
+                self.check();
+            } else if let (Some(heights), Some(rest_from)) = (rest, self.rest_from)
                 && rest_from <= self.to
-                && self.source.is_finished()
             {
                 // The stream is finished without the heights which were waited for: for
                 // the check which is being made they are skipped as the ones below a block are.
-                check.heights.skip(rest_from, self.to);
+                heights.skip(rest_from, self.to);
             }
 
             return Ok(());
@@ -559,10 +527,6 @@ impl<'a, S: Source<'a> + Send> RangeBlocks<'a, S> {
             .rest_from
             .filter(|rest_from| height > *rest_from)
             .map(|rest_from| (rest_from, height - 1));
-
-        if let (Some(check), Some((from, to))) = (&mut self.check, skipped) {
-            check.heights.skip(from, to);
-        }
 
         self.rest_from = height.checked_add(1);
         self.kept_bytes += message.payload.len();
@@ -576,6 +540,8 @@ impl<'a, S: Source<'a> + Send> RangeBlocks<'a, S> {
                 self.start = Start::Unchecked;
                 self.check();
             }
+        } else if let (Some(heights), Some((from, to))) = (rest, skipped) {
+            heights.skip(from, to);
         }
 
         // The block ends the suspicion: it was sent before the stream has lost the rest of
@@ -617,7 +583,8 @@ impl<'a, S: Source<'a> + Send> RangeBlocks<'a, S> {
     fn has_to_wait(&self) -> bool {
         self.check
             .as_ref()
-            .is_some_and(|check| !check.heights.skipped.is_empty())
+            .and_then(|check| check.rest.as_ref())
+            .is_some_and(|heights| !heights.skipped.is_empty())
     }
 
     /// Tells if nothing is being found out about the stream: neither a check is being made, nor
@@ -631,8 +598,7 @@ impl<'a, S: Source<'a> + Send> RangeBlocks<'a, S> {
         self.check = Some(Check {
             request: self.source.check(),
             deadline: after(self.args.check_interval),
-            start: self.start == Start::Unchecked,
-            heights: Heights::default(),
+            rest: (self.start != Start::Unchecked).then(Heights::default),
         });
     }
 
@@ -658,11 +624,11 @@ impl<'a, S: Source<'a> + Send> RangeBlocks<'a, S> {
             _ => self.pause(),
         }
 
-        if check.start {
+        let Some(heights) = check.rest else {
             return self.start_checked(answer);
-        }
+        };
 
-        match Found::new(answer.ok(), check.heights, self.progress()) {
+        match Found::new(answer.ok(), heights, self.progress()) {
             Found::Lost { loss, skipped } => {
                 self.warn_about(skipped, Some(loss));
                 self.suspect(loss, limit);
@@ -896,7 +862,6 @@ fn warning(stream: &str, heights: &[(u64, u64)], because: Option<Loss>) -> Strin
 mod tests {
     use std::collections::VecDeque;
     use std::future::{Future, poll_fn};
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::task::Poll;
     use std::time::Duration;
@@ -1261,8 +1226,8 @@ mod tests {
         /// The stream is over, and it's finished.
         finished: bool,
         /// How many checks the reader has started.
-        checks: Arc<AtomicUsize>,
-        warnings: Arc<Mutex<Vec<String>>>,
+        checks: usize,
+        warnings: Vec<String>,
     }
 
     impl<'a> Source<'a> for Script {
@@ -1291,10 +1256,10 @@ mod tests {
             self.finished
         }
 
-        fn check(&self) -> Request<'a> {
+        fn check(&mut self) -> Request<'a> {
             let events = Arc::clone(&self.events);
 
-            self.checks.fetch_add(1, Ordering::Relaxed);
+            self.checks += 1;
             // The events which wait for the check may come now.
             events
                 .lock()
@@ -1315,7 +1280,7 @@ mod tests {
         }
 
         fn warn(&mut self, warning: &str) {
-            self.warnings.lock().unwrap().push(warning.to_owned());
+            self.warnings.push(warning.to_owned());
         }
     }
 
@@ -1324,8 +1289,6 @@ mod tests {
     enum End {
         /// The service has finished the stream.
         Finished,
-        /// The stream is closed without being finished.
-        Closed,
         /// See [`NoBlock`]: the variants with their reasons.
         Failed(String),
         Unavailable(String),
@@ -1392,13 +1355,11 @@ mod tests {
 
     /// Reads the range as `read` does, with what the test changes in the reading.
     async fn read_as(args: &Args, from: u64, to: u64, events: &[Event], reading: Reading) -> Read {
-        let checks = Arc::new(AtomicUsize::new(0));
-        let warnings = Arc::new(Mutex::new(Vec::new()));
         let script = Script {
             events: Arc::new(Mutex::new(events.iter().copied().collect())),
             finished: false,
-            checks: Arc::clone(&checks),
-            warnings: Arc::clone(&warnings),
+            checks: 0,
+            warnings: Vec::new(),
         };
         let started = Instant::now();
         // The time of the first block which is left when the stream is opened.
@@ -1417,8 +1378,7 @@ mod tests {
 
                         heights.push(message.id.height);
                     }
-                    Ok(None) if blocks.is_finished() => break End::Finished,
-                    Ok(None) => break End::Closed,
+                    Ok(None) => break End::Finished,
                     Err(NoBlock::Failed(reason)) => break End::Failed(reason),
                     Err(NoBlock::Unavailable(error)) => break End::Unavailable(error.to_string()),
                     Err(NoBlock::Timeout(reason)) => break End::Timeout(reason),
@@ -1429,13 +1389,12 @@ mod tests {
             .await
             .expect("the reading of the range is expected to end");
         let time = started.elapsed();
-        let warnings = warnings.lock().unwrap().clone();
 
         Read {
             heights,
             end,
-            warnings,
-            checks: checks.load(Ordering::Relaxed),
+            warnings: blocks.source.warnings,
+            checks: blocks.source.checks,
             time,
         }
     }
@@ -1699,6 +1658,49 @@ mod tests {
         assert_eq!((read.checks, read.time), (2, 3 * INTERVAL));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn premature_closure_before_start_validation_releases_no_blocks() {
+        let args = args(&[]);
+        let buffered = [
+            Event::Block(2),
+            Event::Check,
+            Event::Block(4),
+            Event::Closed,
+        ];
+
+        for events in [&[Event::Closed][..], &buffered] {
+            let read = read(&args, 1, 5, events).await;
+
+            assert_eq!(
+                read.end,
+                End::Failed("the stream is closed before the service has finished it".to_owned())
+            );
+            assert_eq!(read.heights, [0; 0]);
+            assert_eq!(read.warnings, [""; 0]);
+            assert_eq!(read.time, Duration::ZERO);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn start_check_only_needs_the_earliest_height_even_after_done() {
+        let events = [
+            Event::Block(2),
+            Event::Check,
+            Event::Block(4),
+            Event::Done,
+            Event::Answer(Listed {
+                earliest: Some(1),
+                latest: None,
+            }),
+        ];
+        let read = read(&args(&[]), 1, 5, &events).await;
+
+        assert_eq!(read.end, End::Finished);
+        assert_eq!(read.heights, [2, 4]);
+        assert_eq!(read.checks, 1);
+        assert_eq!(read.warnings, [""; 0]);
+    }
+
     /// A stream which is closed or fails while a block is waited for after a check is over as
     /// it is at any other time: it isn't the stream which has lost the range.
     #[tokio::test(start_paused = true)]
@@ -1708,7 +1710,10 @@ mod tests {
         let closed = [&until[..], &[Event::Closed]].concat();
         let failed = [&until[..], &[Event::Failed]].concat();
 
-        assert_eq!(read(&args, 1, 3, &closed).await.end, End::Closed);
+        assert_eq!(
+            read(&args, 1, 3, &closed).await.end,
+            End::Failed("the stream is closed before the service has finished it".to_owned())
+        );
         assert_eq!(
             read(&args, 1, 3, &failed).await.end,
             End::Failed("invalid response of the service: a broken response".to_owned())
